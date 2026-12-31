@@ -24,6 +24,8 @@ PARSER = build_parser()
 ENGINE_NAMES = {"--" + key for key in flag_table.load()["engine"]}
 TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "number": (int, float), "integer": int, "null": type(None)}
 VALUES = [True, False, 1, 0, 1.5, 200, "1", "x", "on", "off", "full", "auto", "LOW", "503", [1], ["a", "b"], [1, 2], {}, None]
+HTTP_BACKEND = {"type": "http", "url": "http://127.0.0.1:8082", "model": "mistral-5-nano-mxfp4",
+                "health": "/health", "start": "echo start", "stop": "echo stop", "gpu": 0}
 
 
 def errors(schema: dict, value, seen: set | None = None) -> list[str]:
@@ -136,6 +138,38 @@ class ConfigSchema(unittest.TestCase):
                       {**one, "adapter": 3},
                       {"alias": "a", "adapter": "v"}):
             self.assertEqual(both(entry), (False, False), entry)
+
+    def test_http_backend_entries(self):
+        valid = {"version": 2, "models": [{"alias": "external", "backend": HTTP_BACKEND}]}
+        self.assertEqual(errors(SCHEMA, valid), [])
+        self.assertTrue(server_takes(valid))
+        without_alias = {"version": 2, "models": [{"backend": HTTP_BACKEND}]}
+        self.assertEqual(errors(SCHEMA, without_alias), [])
+        self.assertTrue(server_takes(without_alias))
+        mixed = {"version": 2, "engine": {"kv": "int8"}, "models": [
+            {"model": "native.basalt", "alias": "native"}, {"backend": HTTP_BACKEND}]}
+        self.assertEqual(errors(SCHEMA, mixed), [])
+        self.assertTrue(server_takes(mixed))
+        remote_backend = {key: value for key, value in HTTP_BACKEND.items() if key != "gpu"}
+        for backend in (remote_backend, {**remote_backend, "gpu": None}):
+            remote = {"version": 2, "models": [{"backend": backend}]}
+            self.assertEqual(errors(SCHEMA, remote), [])
+            self.assertTrue(server_takes(remote))
+        for key, value in (("kv", "int8"), ("gpu", 0), ("max-running", 2), ("model", "local.basalt")):
+            with self.subTest(key=key):
+                config = {"version": 2, "models": [{"backend": HTTP_BACKEND, key: value}]}
+                self.assertNotEqual(errors(SCHEMA, config), [])
+                self.assertFalse(server_takes(config))
+        for key in ("api-key", "token", "authorization"):
+            with self.subTest(credential=key):
+                config = {"version": 2, "models": [{"backend": {**HTTP_BACKEND, key: "secret"}}]}
+                self.assertNotEqual(errors(SCHEMA, config), [])
+                self.assertFalse(server_takes(config))
+        for backend in ({**HTTP_BACKEND, "type": "native"}, {k: v for k, v in HTTP_BACKEND.items() if k != "url"}):
+            with self.subTest(backend=backend):
+                config = {"version": 2, "models": [{"backend": backend}]}
+                self.assertNotEqual(errors(SCHEMA, config), [])
+                self.assertFalse(server_takes(config))
 
     def test_a_key_out_of_its_place_is_refused_by_both(self):
         for key, places, _ in self.settings():

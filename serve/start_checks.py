@@ -47,6 +47,8 @@ def pack_model(a) -> bool:
 
 def check_settings(a, file_engine: list[str], cli_engine: list[str]) -> None:
     """What one configured model's settings alone say, with no engine and no file read; ValueError for what stops the start."""
+    if getattr(a, "backend", None) is not None:
+        return
     check_gpu(a.gpu, a.gpu_mode, a.gpu_share)
     pool = gpu_text(a.gpu_mode) == "pool"
     if pool and a.mock_engine:
@@ -92,6 +94,12 @@ def check_router_limits(a) -> None:
 
 def check_start(settings: list[tuple]) -> None:
     """Every check above over the models of one start, as model_settings() gives them."""
+    external = [m for m, *_ in settings if getattr(m, "backend", None) is not None]
+    if external:
+        if settings[0][0].max_loaded_models != 1:
+            raise ValueError("HTTP backend entries require --max-loaded-models 1")
+        if settings[0][0].model_cache_mib:
+            raise ValueError("--model-cache-mib cannot be used with HTTP backend entries")
     for m, _, file_engine, cli_engine in settings:
         check_settings(m, file_engine, cli_engine)
     aliases = [m[0].alias for m in settings if m[0].alias]

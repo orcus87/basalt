@@ -11,6 +11,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 if __name__ == "__main__":  # basalt-bench runs this file from the caller's working directory
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -35,6 +36,8 @@ ENTRY_OPTIONS = frozenset(k for k, e in SERVER_FLAGS.items() if flag_table.facts
 MODEL_OPTIONS = frozenset(k for k, e in SERVER_FLAGS.items() if flag_table.facts(e).get("scope") == "entry")
 # the `grammar` option when neither the file nor the command line sets it
 GRAMMAR_DEFAULT = flag_table.facts(SERVER_FLAGS["grammar"])["default"]
+HTTP_BACKEND_KEYS = frozenset({"type", "url", "model", "health", "start", "stop", "gpu"})
+HTTP_CREDENTIAL_WORDS = frozenset({"authorization", "auth", "credentials", "cookie", "headers"})
 
 
 def engine_flags_of(engine_bin: str) -> set[str] | None:
@@ -121,7 +124,7 @@ def engine_words(key: str, value) -> list[str]:
 class ModelEntry:
     """One entry of "models": its server options as command-line words, the engine words of the top-level "engine" (taken
     where the model has the flag) and its own (a flag it lacks stops the start)."""
-    path: str
+    path: str | None
     argv: list[str] = field(default_factory=list)
     shared_words: list[str] = field(default_factory=list)
     own_words: list[str] = field(default_factory=list)
@@ -130,6 +133,7 @@ class ModelEntry:
     adapters: list[adapters.AdapterEntry] = field(default_factory=list)    # the entries that name it as their base
     adapter_files: list[str] = field(default_factory=list)                 # its own "adapter"
     draft_vocab: tuple[str, str] | None = None                             # its effective setting name and file
+    backend: dict | None = None                                             # an external HTTP backend, if this is one
 
 
 @dataclass
@@ -284,6 +288,84 @@ def settings_view(config: str | None, cli: list[str]) -> dict:
     return view
 
 
+def read_http_backend(value, where: str) -> dict:
+    """The validated object of one external HTTP model entry.
+
+    The backend object is deliberately a closed set of fields: in particular, upstream credentials do not belong in
+    the ordinary config file. They can be supplied by the process environment or a secret file by the lifecycle code.
+    """
+    if not isinstance(value, dict):
+        raise ValueError(f"{where}.backend: expected an object")
+    for key in value:
+        words = re.split(r"[^a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", str(key)).lower())
+        if secret_name(key) or not HTTP_CREDENTIAL_WORDS.isdisjoint(words):
+            raise ValueError(f"{where}.backend.{key}: credentials must be supplied through environment variables or "
+                             "a secret file, not the config file")
+    extra = set(value) - HTTP_BACKEND_KEYS
+    if extra:
+        raise ValueError(f"{where}.backend: unexpected key {sorted(extra)[0]!r}")
+    if value.get("type") != "http":
+        raise ValueError(f'{where}.backend.type: expected "http"')
+    for key in ("url", "model"):
+        if not isinstance(value.get(key), str) or not value[key].strip():
+            raise ValueError(f"{where}.backend.{key}: expected a non-empty string")
+    url = value["url"]
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        raise ValueError(f"{where}.backend.url: expected an HTTP(S) URL") from None
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or any(c.isspace() for c in url):
+        raise ValueError(f"{where}.backend.url: expected an HTTP(S) URL")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"{where}.backend.url: expected a base URL without a query or fragment")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{where}.backend.url: credentials must not be embedded in the URL")
+    for key in ("health", "start", "stop"):
+        if key in value and (not isinstance(value[key], str) or not value[key].strip()):
+            raise ValueError(f"{where}.backend.{key}: expected a non-empty string")
+    if "health" in value and not value["health"].startswith("/"):
+        raise ValueError(f"{where}.backend.health: expected an absolute path")
+    for key in ("start", "stop"):
+        if key in value:
+            try:
+                command = shlex.split(value[key])
+            except ValueError as e:
+                raise ValueError(f"{where}.backend.{key}: invalid command: {e}") from None
+            if not command:
+                raise ValueError(f"{where}.backend.{key}: expected a non-empty command")
+    if "gpu" in value and value["gpu"] is not None:
+        gpu = value["gpu"]
+        if isinstance(gpu, str):
+            parts = [part.strip() for part in gpu.split(",") if part.strip()]
+            if not parts or any(not part.isdigit() for part in parts):
+                raise ValueError(f"{where}.backend.gpu: expected comma-separated non-negative integers")
+        elif isinstance(gpu, bool) or not isinstance(gpu, (int, float, list)):
+            raise ValueError(f"{where}.backend.gpu: expected null, a GPU number, string, or list of numbers")
+        elif isinstance(gpu, list):
+            if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+                       and int(x) == x and x >= 0 for x in gpu):
+                raise ValueError(f"{where}.backend.gpu: expected non-negative integers")
+        elif not math.isfinite(gpu) or int(gpu) != gpu or gpu < 0:
+            raise ValueError(f"{where}.backend.gpu: expected a non-negative integer")
+    return dict(value)
+
+
+def check_http_cli(ap: argparse.ArgumentParser, cli: list[str], where: str) -> None:
+    """Refuse native model/engine options on the command line for an HTTP entry, rather than silently dropping them."""
+    _, extras = ap.parse_known_args(cli)
+    for word in extras:
+        if word.startswith("--"):
+            flag = word.partition("=")[0]
+            raise ValueError(f"{where}: native engine setting {flag} is not allowed for an HTTP backend")
+    native = ENTRY_OPTIONS | MODEL_OPTIONS
+    for act in ap._actions:
+        for option in act.option_strings:
+            if option.startswith("--") and any(word == option or word.startswith(option + "=") for word in cli):
+                name = config_name(option).removeprefix("no-")
+                if name in native:
+                    raise ValueError(f"{where}: native model setting {option} is not allowed for an HTTP backend")
+
+
 def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] | None = None,
                      text: str | None = None) -> ConfigFile:
     """A --config JSON file {"version": 2, "server": {...}, "engine": {...}, "models": [{...}]}. `server` holds what the
@@ -325,6 +407,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
             refuse(e)
     shared_model: dict[str, list[str]] = {}
     shared_engine: dict[str, list[str]] = {}
+    has_native_entries = any("backend" not in candidate for candidate in entries)
     for key, value in shared.items():
         try:
             name = config_name(key)
@@ -342,6 +425,21 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
     adapted: list[adapters.AdapterEntry] = []
     for i, entry in enumerate(entries):
         where = f"models[{i}]"
+        if "backend" in entry:
+            try:
+                backend = read_http_backend(entry["backend"], where)
+                for key in entry:
+                    if key not in ("alias", "backend"):
+                        raise ValueError(f"{where}.{key}: native model settings are not allowed for an HTTP backend")
+                if (shared_model or shared_engine) and not has_native_entries:
+                    raise ValueError(f'{where}: native settings in "engine" are not allowed for an HTTP backend')
+                argv = option_words(where, "alias", entry["alias"], known["alias"], here) if "alias" in entry else []
+            except ValueError as e:
+                refuse(e)
+                backend = entry.get("backend") if isinstance(entry.get("backend"), dict) else None
+                argv = []
+            models.append(ModelEntry(None, argv, index=i, backend=backend))
+            continue
         if "base" in entry:
             adapted += adapter_entry(i, entries, shared_model, known, here, refuse)
             continue
@@ -399,6 +497,8 @@ def adapter_entry(i: int, entries: list[dict], shared: dict[str, list[str]], kno
         base = adapters.base_of_entry(i, entries)
     except ValueError as e:
         wrong(str(e))
+    if good and "backend" in entries[base]:
+        wrong(f"{where}.base: an HTTP backend cannot have native adapters")
     if not isinstance(alias, str) or not alias.strip():
         wrong(f'{where}: an entry with a "base" needs an "alias", the name its requests ask for')
     elif any(e.get("alias") == alias for k, e in enumerate(entries) if k != i):
@@ -440,6 +540,12 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None, te
     answers = dict(zip(probes, parallel_map(lambda p: refused(p[0], list(p[1])), probes))) if refused is not None else {}
     out = []
     for entry in cfg.models:
+        if entry.backend is not None:
+            check_http_cli(ap, cli, f"models[{entry.index}]")
+            settings = parse_settings(ap, cli, cfg.server_argv, entry.argv)
+            settings[0].backend = entry.backend
+            out.append(settings)
+            continue
         kept, skipped = [], []
         for group in engine_groups(entry.shared_words):
             if answers.get((entry.path, tuple(group))):
@@ -464,6 +570,7 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     a = ap.parse_known_args(file_argv + cli)[0]
     a.skipped = []
     a.adapters, a.adapter_files = [], []        # a config file's (model_settings)
+    a.backend = None                            # replaced with the entry's metadata for an HTTP model
     a.sampling_launch = {k: getattr(a, k) for k in SAMPLING_KEYS if getattr(a, k) is not None}
     a.sampling_cli = {k for k in a.sampling_launch if getattr(a_cli, k) is not None}
     a.pricing_cli = set()
@@ -912,6 +1019,8 @@ def bench_args(path: str, engine_bin: str) -> list[str]:
     if len(settings) != 1:
         raise ValueError("basalt-bench needs exactly one model in the config file")
     args, _, words, _ = settings[0]
+    if args.backend is not None:
+        raise ValueError("basalt-bench does not support HTTP backend entries")
     known = engine_flags_of(engine_bin)
     if known is None:
         raise ValueError(f"cannot run {engine_bin} --list-flags")

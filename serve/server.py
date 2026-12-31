@@ -58,6 +58,8 @@ from serve.router import Router  # noqa: E402
 from serve.startup import Registry, Shared  # noqa: E402
 from serve.service_sleep import meminfo_mib  # noqa: E402
 from serve.service import Service  # noqa: E402
+from serve.http_backend import HTTPBackendClient  # noqa: E402
+from serve.external_service import ExternalService  # noqa: E402
 from serve.engine.progress import load_progress                             # noqa: E402
 from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # noqa: E402
 from serve.util.loglevel import ERR, WARN, LevelReader                     # noqa: E402
@@ -363,6 +365,22 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     return svc
 
 
+def build_external_model(a) -> ExternalService:
+    """Build one external HTTP model without reading a native pack."""
+    backend = a.backend
+    client = HTTPBackendClient(
+        backend["url"],
+        backend["model"],
+        health_path=backend.get("health", "/health"),
+        api_key_env="BASALT_EXTERNAL_API_KEY" if os.environ.get("BASALT_EXTERNAL_API_KEY") else None,
+        api_key_file=os.environ.get("BASALT_EXTERNAL_API_KEY_FILE") or None,
+        start_command=backend.get("start"),
+        stop_command=backend.get("stop"),
+        timeout=900,
+    )
+    return ExternalService(client, model=a.alias or backend["model"], gpu=backend.get("gpu"))
+
+
 RAM_FLOOR_BEAT_MIB = 1024    # kept free above the engines' own RAM reserve while models are parked
 RAM_RESERVE_DEFAULT_MIB = 2048
 
@@ -403,6 +421,18 @@ def configured_max_context(cli: list[str], file: list[str]) -> int:
     if value is None:
         value = flag_int(file, "--max-context")
     return 0 if value is None else value
+
+
+def _registry_alias(m):
+    if getattr(m, "backend", None) is not None:
+        return m.alias or m.backend["model"]
+    return m.alias
+
+
+def _registry_file(m) -> str:
+    if getattr(m, "backend", None) is not None:
+        return m.backend["model"]
+    return Path(m.model).name if m.model else "basalt"
 
 
 def main() -> int:
@@ -506,7 +536,7 @@ def main() -> int:
         print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
                                f"url-hosts={','.join(a.image_url_host) or '-'} "
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
-    registry = Registry([(m.alias, Path(m.model).name if m.model else "basalt",
+    registry = Registry([(_registry_alias(m), _registry_file(m),
                           configured_max_context(cli_engine, file_engine), [e.alias for e, _ in m.adapters])
                          for m, _, file_engine, cli_engine in settings])
     shared.config_editor = ConfigEditor(a.config, sys.argv[1:], engine_bin, lambda: [(s.name, s.file) for s in registry.slots],
@@ -572,11 +602,15 @@ def main() -> int:
             known = engine_flags_of(engine_bin) if engine_bin else None
         except ValueError as e:
             return give_up(str(e))
-        plans = parallel_map(lambda m: plan_of(m[0], m[2], m[3]), checked)
+        plans = parallel_map(lambda m: None if getattr(m[0], "backend", None) is not None
+                             else plan_of(m[0], m[2], m[3]), checked)
         cfgs: list[dict | None] = []
         for i, ((m, used, file_engine, cli_engine), plan) in enumerate(zip(checked, plans)):
             try:
-                cfgs.append(check_model(m, file_engine, cli_engine, used, known, plan))
+                if getattr(m, "backend", None) is not None:
+                    cfgs.append({"backend": m.backend, "model_name": m.alias or m.backend["model"], "items": []})
+                else:
+                    cfgs.append(check_model(m, file_engine, cli_engine, used, known, plan))
             except ModelError as e:
                 cfgs.append(None)
                 refuse(i, str(e))
@@ -597,20 +631,32 @@ def main() -> int:
                 return
             m = checked[i][0]
             cfgs[i]["shared_items"], cfgs[i]["name_width"] = shared_items, width
+            external = getattr(m, "backend", None) is not None
             try:
-                configs = replica_configs(cfgs[i])
-                replicas = [build_model(m, cfg, logs, multi or len(configs) > 1, known) for cfg in configs]
-                warn_without_conversation_cache(replicas)
-                s = replicas[0]
-                pool = replicas if len(replicas) > 1 else []
-                check_models([*router.services, s], {**router.pools, s: replicas})
-                try:
+                if external:
+                    try:
+                        s = build_external_model(m)
+                    except ValueError as e:
+                        raise ModelError(str(e)) from None
+                    replicas = [s]
+                    pool = []
+                    adapted = []
+                    check_models([*router.services, s], {**router.pools, s: replicas})
                     registry.check_name(i, s.model)
-                    adapted = adapted_services(s, m, cfgs[i])
-                except ValueError as e:
-                    raise ModelError(str(e)) from None
-                for replica in replicas[1:]:
-                    replica.share_model_state(s)
+                else:
+                    configs = replica_configs(cfgs[i])
+                    replicas = [build_model(m, cfg, logs, multi or len(configs) > 1, known) for cfg in configs]
+                    warn_without_conversation_cache(replicas)
+                    s = replicas[0]
+                    pool = replicas if len(replicas) > 1 else []
+                    check_models([*router.services, s], {**router.pools, s: replicas})
+                    try:
+                        registry.check_name(i, s.model)
+                        adapted = adapted_services(s, m, cfgs[i])
+                    except ValueError as e:
+                        raise ModelError(str(e)) from None
+                    for replica in replicas[1:]:
+                        replica.share_model_state(s)
                 tp = totals_path_of(a.totals_file, a.config)
                 if tp and multi:
                     try:
@@ -638,7 +684,8 @@ def main() -> int:
             for replica in replicas:
                 replica.start_idle_unload(unloader=lambda idle_for=None, r=replica: router.unload(r, idle_for=idle_for))
                 replica.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
-                replica.on_loaded = announcer(replica, m)
+                if not external:
+                    replica.on_loaded = announcer(replica, m)
             router.add_service(s, i, pool, adapted)
         services = list(router.services)
         if not services:

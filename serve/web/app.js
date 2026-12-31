@@ -130,10 +130,11 @@ observeMap(() => active, () => { if (M) draw(); });
 
 /* ---- tabs: Requests | Stats | Slots | Hardware | Logs (keys 1-5 and L; #tab=req|stats|slots|hw|logs opens one) ---- */
 const TABS = ["req", "stats", "slots", "hw", "logs"];
+const tabsFor = () => M && M.external ? ["req"] : TABS;
 const fromHash = (/tab=(\w+)/.exec(location.hash) || [])[1];
 let tab = (t => TABS.includes(t) ? t : "req")(fromHash || storeGet("basalt.tab3"));
 function setTab(t) {
-  if (!TABS.includes(t)) return;
+  if (!tabsFor().includes(t)) return;
   tab = t; storeSet("basalt.tab3", tab);
   draw(); drawPanes();
 }
@@ -141,8 +142,9 @@ $("#tabs").addEventListener("click", e => { const b = e.target.closest("button[d
 const onKey = e => {
   if (e.target.closest("input, textarea, .top") || e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key.toLowerCase();
-  if (k >= "1" && k <= "5") setTab(TABS[+k - 1]);
-  else if (k === "l") setTab("logs");
+  const tabs = tabsFor();
+  if (k >= "1" && k <= String(tabs.length)) setTab(tabs[+k - 1]);
+  else if (k === "l" && !(M && M.external)) setTab("logs");
 };
 $("#ticker").addEventListener("click", () => setTab("logs"));
 function drawTabs(live, reqs, slots, total, G) {
@@ -153,12 +155,14 @@ function drawTabs(live, reqs, slots, total, G) {
     ["slots", BTI18N.t('tabs.slots'), active ? (total > 1 ? BTI18N.t('tabs.activeOf', { active, total }) : BTI18N.t('tabs.oneActive')) : total > 1 ? "" : BTI18N.t('tabs.oneSlot'), active ? "hot" : ""],
     ["hw", BTI18N.t('tabs.hardware'), G.length ? BTI18N.t(G.length === 1 ? 'tabs.gpuOne' : 'tabs.gpus', { n: G.length }) : "", ""],
     ["logs", BTI18N.t('tabs.logs'), warnCount ? BTI18N.t('tabs.warnBadge', { n: warnCount }) : logCount ? fmt(logCount) : "", warnCount ? "warn" : ""]];
-  html($("#tabs"), T.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
+  const visible = M && M.external ? T.filter(t => t[0] === "req") : T;
+  html($("#tabs"), visible.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
     + `<span>${esc(t[1])}</span>${t[2] ? `<em class="${t[3]}">${esc(t[2])}</em>` : ""}</button>`).join(""));
-  title($("#tabs").lastElementChild, warnCount ? BTI18N.t('tabs.logLinesWarnings', { n: fmt(logCount), warnings: warnCount }) : BTI18N.t('tabs.logLines', { n: fmt(logCount) }));
+  if (!(M && M.external)) title($("#tabs").lastElementChild, warnCount ? BTI18N.t('tabs.logLinesWarnings', { n: fmt(logCount), warnings: warnCount }) : BTI18N.t('tabs.logLines', { n: fmt(logCount) }));
 }
 function drawPanes() {
-  TABS.forEach(t => { $(`#p-${t}`).hidden = t !== tab; });
+  const allowed = tabsFor();
+  TABS.forEach(t => { $(`#p-${t}`).hidden = !allowed.includes(t) || t !== tab; });
   $("#lfilter").hidden = tab !== "logs"; if (tab !== "logs") $("#jump").hidden = true;
   if (tab === "logs" && follow) logEl.scrollTop = logEl.scrollHeight;   // a hidden log cannot scroll; catch up when shown
 }
@@ -371,8 +375,10 @@ function scheduleDraw() {
 }
 function draw() {
   if (!M || !active || document.hidden) return;
+  if (M.external && tab !== "req") tab = "req";
   const live = M.live || {}, eng = M.engine || {}, hist = M.history || {}, reqs = M.requests || [];
-  const total = (live.slots || {}).total || 1, slots = M.slots || [];
+  const external = !!M.external;
+  const total = external ? 1 : (live.slots || {}).total || 1, slots = external ? [] : M.slots || [];
   const models = M.models || [];
   const listed = live.models ? M.loaded_requests : reqs;     // the Requests tab: with several models loaded, all of theirs
   const none = models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading");
@@ -385,7 +391,8 @@ function draw() {
   saver(none);
   drawHero(live, hist, reqs, M.best || {}, slots, total);
   const gpus = M.hardware?.gpus || [], pool = !!M.replicas?.length;
-  if (!none) drawExperts(M, eng, reqs[0], pool ? 0 : Math.max(0, gpus.length - 1));
+  $(".hero .exp").hidden = external;
+  if (!none && !external) drawExperts(M, eng, reqs[0], pool ? 0 : Math.max(0, gpus.length - 1));
   drawTabs(live, listed, slots, total, gpus);
   // only the open pane is drawn; the others are drawn when opened
   if (tab === "req") drawReq(live, listed, total);

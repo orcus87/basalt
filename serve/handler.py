@@ -6,9 +6,10 @@ import math
 import os
 import re
 import time
+import uuid
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 from serve.adapted import base_of, on_replica
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
@@ -367,6 +368,180 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             raise ClientGone from None
             self.svc = on_replica(self.svc, self.turn.replica)
 
+        def _send_external_response(self, response) -> None:
+            body = response.body
+            self.send_response(response.status)
+            self._cors()
+            for key, value in response.headers.items():
+                if key.lower() not in {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+                                       "te", "trailer", "transfer-encoding", "upgrade", "content-length"}:
+                    self.send_header(key, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_external_error(self, exc) -> None:
+            status = getattr(exc, "status", None) or getattr(exc, "gateway_status", 502)
+            body = getattr(exc, "body", b"") or b""
+            if not body:
+                self._json(status, {"error": {"message": str(exc), "type": "server_error"}})
+                return
+            self.send_response(status)
+            self._cors()
+            for key, value in (getattr(exc, "headers", {}) or {}).items():
+                if key.lower() not in {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+                                       "te", "trailer", "transfer-encoding", "upgrade", "content-length"}:
+                    self.send_header(key, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _external_headers(self, accept: str) -> dict[str, str]:
+            excluded = {"host", "content-length", "connection", "keep-alive", "transfer-encoding", "upgrade",
+                        "authorization", "x-api-key", "proxy-authorization", "proxy-connection", "cookie"}
+            headers = {key: value for key, value in self.headers.items()
+                       if key.lower() not in excluded and key.lower() != "accept"}
+            headers["Accept"] = accept
+            return headers
+
+        def _external_target(self, path: str) -> str:
+            normalized = path if path.startswith("/v1/") else "/v1" + path
+            query = urlsplit(self.path).query
+            return normalized + ("?" + query if query else "")
+
+        def _external_usage(self, line: bytes, usage: dict) -> None:
+            stripped = line.strip()
+            if not stripped.startswith(b"data:"):
+                return
+            data = stripped[5:].strip()
+            if not data or data == b"[DONE]":
+                return
+            try:
+                item = json.loads(data)
+            except (TypeError, ValueError):
+                return
+            if not isinstance(item, dict):
+                return
+            if isinstance(item.get("usage"), dict):
+                usage.update(item["usage"])
+                self.svc.note_usage(item["usage"])
+            if item.get("choices"):
+                self.svc.first_token()
+
+        def _external_request(self, path: str, req: dict) -> None:
+            from serve.http_backend import HTTPBackendError, StreamCancelled
+
+            if path not in ("/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions"):
+                self._json(501, {"error": {"message": "this API is not implemented for an external HTTP backend",
+                                           "type": "invalid_request_error"}})
+                return
+            stream = bool(req.get("stream"))
+            self._open_live("external-" + uuid.uuid4().hex[:24], req, self._session_id(req))
+            # Do not open SSE while queued: an upstream HTTP error must still be able to return its original status
+            # and body. The stream headers are sent only after the upstream response is known to be successful.
+            self._take_turn(stream=False)
+            self.svc.load()
+            self.svc.monitor.begin(path, req)
+            self.svc.begin_request(path)
+            cancel = self._client_cancel()
+            lines = None
+            finished = False
+
+            def finish(**kwargs) -> None:
+                nonlocal finished
+                if not finished:
+                    self.svc.finish_request(path=path, **kwargs)
+                    finished = True
+
+            try:
+                if not stream:
+                    response = self.svc.client.request_json("POST", self._external_target(path), req,
+                                                            headers=self._external_headers("application/json"), cancel=cancel)
+                    self._send_external_response(response)
+                    try:
+                        payload = response.json()
+                    except (TypeError, ValueError):
+                        payload = {}
+                    usage = payload.get("usage", {}) if isinstance(payload, dict) else {}
+                    if isinstance(usage, dict):
+                        self.svc.note_usage(usage)
+                    choices = payload.get("choices", []) if isinstance(payload, dict) else []
+                    finish_reason = choices[0].get("finish_reason", "stop") if choices else "stop"
+                    details = usage.get("prompt_tokens_details", {}) if isinstance(usage, dict) else {}
+                    finish(prompt_tokens=usage.get("prompt_tokens", 0) if isinstance(usage, dict) else 0,
+                           cached_tokens=details.get("cached_tokens", 0) if isinstance(details, dict) else 0,
+                           completion_tokens=usage.get("completion_tokens", 0) if isinstance(usage, dict) else 0,
+                           finish=finish_reason or "stop")
+                    return
+
+                lines = self.svc.client.stream_sse(self._external_target(path), req, cancel=cancel,
+                                                   headers=self._external_headers("text/event-stream"))
+                try:
+                    first = next(lines)
+                except StopIteration:
+                    finish(finish="error", error="upstream returned an empty stream")
+                    self._json(502, {"error": {"message": "upstream returned an empty stream", "type": "server_error"}})
+                    return
+                self._sse()
+                self.wfile.write(first)
+                self.wfile.flush()
+                usage: dict = {}
+                self._external_usage(first, usage)
+                for line in lines:
+                    if cancel.is_set():
+                        raise StreamCancelled("client disconnected")
+                    self._external_usage(line, usage)
+                    self.wfile.write(line)
+                    self.wfile.flush()
+                details = usage.get("prompt_tokens_details", {}) if isinstance(usage, dict) else {}
+                finish(prompt_tokens=usage.get("prompt_tokens", 0) if isinstance(usage, dict) else 0,
+                       cached_tokens=details.get("cached_tokens", 0) if isinstance(details, dict) else 0,
+                       completion_tokens=usage.get("completion_tokens", 0) if isinstance(usage, dict) else 0,
+                       finish="stop")
+            except StreamCancelled:
+                finish(finish="cancel")
+            except HTTPBackendError as exc:
+                finish(finish="error", error=str(exc))
+                if self.sse_open:
+                    payload = json.dumps({"error": {"message": str(exc), "type": "server_error"}}, ensure_ascii=False)
+                    try:
+                        self.wfile.write(b"data: " + payload.encode("utf-8") + b"\n\ndata: [DONE]\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                else:
+                    self._send_external_error(exc)
+            except OSError:
+                cancel.set()
+                finish(finish="cancel")
+            finally:
+                if lines is not None:
+                    lines.close()
+                if not finished:
+                    finish(finish="error", error="request ended unexpectedly")
+
+        def _external_models_service(self, name: str | None = None):
+            if name is None:
+                name = parse_qs(urlsplit(self.path).query).get("model", [None])[0]
+            if name is not None:
+                svc = router.service_for(name)
+                return svc if getattr(svc, "backend_type", None) == "http" else None
+            if len(router.services) == 1:
+                svc = router.services[0]
+                return svc if getattr(svc, "backend_type", None) == "http" else None
+            return None
+
+        def _forward_external_get(self, svc, target: str) -> None:
+            from serve.http_backend import HTTPBackendError
+
+            self.svc = svc
+            try:
+                response = svc.client.request("GET", target, headers=self._external_headers("application/json"))
+            except HTTPBackendError as exc:
+                self._send_external_error(exc)
+            else:
+                self._send_external_response(response)
+
         def _split_page(self, origin) -> bool:
             """On the API listener of split ports: `origin` is this server's own page, on the web port."""
             return surface == "api" and page_origin(origin, self.headers.get("Host"), shared.host_names, web_port)
@@ -586,11 +761,20 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self._json(200, {"result": "KoboldCpp", "version": "1.122.1-basalt-raw"})
             elif path in ("/v1/models", "/models"):
                 if self._authorized():
+                    if path == "/v1/models":
+                        external = self._external_models_service()
+                        if external is not None:
+                            return self._forward_external_get(external, self.path)
                     models = router.models()
                     # "data" is the OpenAI list shape; "models" is what newer Codex builds decode
                     self._json(200, {"object": "list", "data": models, "models": models})
             elif path.startswith("/v1/models/") or path.startswith("/models/"):
                 if self._authorized():
+                    name = unquote(path.split("/models/", 1)[1]).strip("/")
+                    svc = router.service_for(name) if path.startswith("/v1/") else None
+                    if svc is not None and getattr(svc, "backend_type", None) == "http":
+                        target = "/v1/models/" + quote(svc.client.model, safe="")
+                        return self._forward_external_get(svc, target)
                     self._one_model(path.split("/models/", 1)[1])
             elif path == "/props":
                 if self._authorized():
@@ -710,6 +894,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         result = router.unload(target)
                         if result == "busy":
                             raise ModelBusy("a request is running or queued")
+                    elif getattr(target, "backend_type", None) == "http":
+                        self._take_turn()
+                        router.load(target)
+                        result = "loaded"
                     elif target in router.pools or target.loading:                 # a load in progress: wait for it like any request
                         self._take_turn()
                         router.load(target)
@@ -835,6 +1023,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self.svc is None:
                     self._unknown_model(path, requested)
                     return
+                if getattr(self.svc, "backend_type", None) == "http":
+                    return self._external_request(path, req)
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.svc.monitor.begin(path, req)
                 self.svc.request_ctx.path = path

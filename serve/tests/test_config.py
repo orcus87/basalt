@@ -44,6 +44,8 @@ from tools.flags.table import built_in_models  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 TMP = tempfile.TemporaryDirectory()
 posix_only = unittest.skipUnless(os.name == "posix", "POSIX paths and symlinks")
+HTTP_BACKEND = {"type": "http", "url": "http://127.0.0.1:8082", "model": "mistral-5-nano-mxfp4",
+                "health": "/health", "start": "echo start", "stop": "echo stop", "gpu": 0}
 
 
 def write(text: str, name: str | None = None) -> str:
@@ -454,6 +456,102 @@ class ConfigFile(unittest.TestCase):
         engine = load_config_file(conf({"models": [{"model": "m"}], "engine": {
             "kv": "int8", "resident_experts": True, "no-x": False, "rate": 0.5}}), build_parser()).models[0].shared_words
         self.assertEqual(engine, ["--kv", "int8", "--resident-experts", "--rate", "0.5"])
+
+
+class HttpBackend(unittest.TestCase):
+    def test_http_entry_needs_no_local_model_and_keeps_metadata(self):
+        path = conf({"version": 2, "models": [{"alias": "external", "backend": HTTP_BACKEND}]})
+        cfg = load_config_file(path, build_parser())
+        self.assertIsNone(cfg.models[0].path)
+        self.assertEqual(cfg.models[0].backend, HTTP_BACKEND)
+        (a, _, file_words, _), = model_settings(build_parser(), ["--config", path])
+        self.assertEqual(a.alias, "external")
+        self.assertIsNone(a.model)
+        self.assertEqual(a.backend, HTTP_BACKEND)
+        self.assertEqual(file_words, [])
+
+    def test_native_entry_keeps_its_existing_settings(self):
+        path = conf({"models": [{"model": "m.basalt", "alias": "native", "kv": "int8"}]})
+        cfg = load_config_file(path, build_parser())
+        self.assertIsNone(cfg.models[0].backend)
+        (a, _, file_words, _), = model_settings(build_parser(), ["--config", path])
+        self.assertEqual(a.alias, "native")
+        self.assertIsNone(a.backend)
+        self.assertEqual(file_words, ["--kv", "int8"])
+
+    def test_http_entry_coexists_with_native_engine_settings(self):
+        path = conf({"engine": {"kv": "int8"}, "models": [
+            {"model": "native.basalt", "alias": "native"},
+            {"alias": "external", "backend": HTTP_BACKEND},
+        ]})
+        cfg = load_config_file(path, build_parser())
+        self.assertIsNone(cfg.models[0].backend)
+        self.assertEqual(cfg.models[1].backend, HTTP_BACKEND)
+        settings = model_settings(build_parser(), ["--config", path])
+        self.assertEqual(len(settings), 2)
+        _, _, native_words, _ = settings[0]
+        external_args, _, external_words, _ = settings[1]
+        self.assertIn("--kv", native_words)
+        self.assertEqual(external_args.backend, HTTP_BACKEND)
+        self.assertEqual(external_words, [])
+
+    def test_http_entry_rejects_native_settings(self):
+        for key, value in (("kv", "int8"), ("gpu", 0), ("max-running", 2), ("model", "local.basalt"),
+                           ("base", "native"), ("adapter", "v.gguf")):
+            with self.subTest(key=key):
+                path = conf({"models": [{"backend": HTTP_BACKEND, key: value}]})
+                with self.assertRaisesRegex(ValueError, "native model settings"):
+                    load_config_file(path, build_parser())
+        path = conf({"engine": {"kv": "int8"}, "models": [{"backend": HTTP_BACKEND}]})
+        with self.assertRaisesRegex(ValueError, 'native settings in "engine"'):
+            load_config_file(path, build_parser())
+        path = conf({"models": [{"alias": "external", "backend": HTTP_BACKEND},
+                                {"alias": "adapted", "base": "external", "adapter": "v.gguf"}]})
+        with self.assertRaisesRegex(ValueError, "HTTP backend cannot have native adapters"):
+            load_config_file(path, build_parser())
+
+    def test_http_entry_rejects_native_command_line_settings(self):
+        path = conf({"models": [{"backend": HTTP_BACKEND}]})
+        for extra in (["--kv", "int8"], ["--gpu", "0"], ["--no-grammar"]):
+            with self.subTest(extra=extra):
+                with self.assertRaisesRegex(ValueError, "native .*setting"):
+                    model_settings(build_parser(), ["--config", path, *extra])
+
+    def test_http_backend_rejects_credentials(self):
+        for key in ("api-key", "api_key", "token", "password", "authorization"):
+            with self.subTest(key=key):
+                path = conf({"models": [{"backend": {**HTTP_BACKEND, key: "secret"}}]})
+                with self.assertRaisesRegex(ValueError, "credentials"):
+                    load_config_file(path, build_parser())
+        path = conf({"models": [{"backend": {**HTTP_BACKEND, "url": "http://user:pass@127.0.0.1:8082"}}]})
+        with self.assertRaisesRegex(ValueError, "credentials"):
+            load_config_file(path, build_parser())
+        path = conf({"models": [{"backend": {**HTTP_BACKEND, "url": "http://127.0.0.1:8082/?token=secret"}}]})
+        with self.assertRaisesRegex(ValueError, "query or fragment"):
+            load_config_file(path, build_parser())
+
+    def test_http_backend_gpu_remote_and_validation(self):
+        backend = {key: value for key, value in HTTP_BACKEND.items() if key != "gpu"}
+        path = conf({"models": [{"backend": backend}]})
+        cfg = load_config_file(path, build_parser())
+        self.assertNotIn("gpu", cfg.models[0].backend)
+        for gpu in (None, 0, "0,1", [], [0, 1]):
+            with self.subTest(valid=gpu):
+                path = conf({"models": [{"backend": {**backend, "gpu": gpu}}]})
+                load_config_file(path, build_parser())
+        for gpu in (-1, 1.5, "", "0,x", [0, -1], [True]):
+            with self.subTest(invalid=gpu):
+                path = conf({"models": [{"backend": {**backend, "gpu": gpu}}]})
+                with self.assertRaises(ValueError):
+                    load_config_file(path, build_parser())
+
+    def test_http_backend_rejects_empty_commands_and_relative_health(self):
+        for key, value in (("health", ""), ("health", "http://127.0.0.1/health"),
+                           ("start", ""), ("stop", " "), ("start", "\"unterminated")):
+            with self.subTest(key=key, value=value):
+                path = conf({"models": [{"backend": {**HTTP_BACKEND, key: value}}]})
+                with self.assertRaises(ValueError):
+                    load_config_file(path, build_parser())
 
 
 class Precedence(unittest.TestCase):

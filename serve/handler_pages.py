@@ -92,6 +92,9 @@ def page_routes(router, shared):
             if svc is None:
                 self._json(404, {"error": {"message": "model not found"}})
                 return
+            if getattr(svc, "backend_type", None) == "http":
+                return self._json(501, {"error": {"type": "server_error",
+                                                  "message": "native model properties are not available for an external HTTP backend"}})
             try:
                 if not router.multi:
                     svc.wait_load()                          # a load in progress is waited for, not refused

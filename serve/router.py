@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import sys
 import threading
 import time
 
@@ -88,6 +89,10 @@ class Router(RouterQueue, RouterStatus):
         self.ram_floor_mib = ram_floor_mib
         self.park_lock = threading.RLock()              # the cache's books and the engines it ends
         self.registry = registry                        # the models still to register, or None when all are here
+        if shared is None and self.services and getattr(self.services[0], "backend_type", None) == "http":
+            from serve.startup import Shared
+            from serve.util.logbuf import LogBuffer
+            shared = Shared(LogBuffer())
         self.shared = shared if shared is not None else self.services[0]   # key, hosts, image sources, logs
         self._front = self.services[0] if self.services else None   # stands in for the model shown while none is loaded
         if len(self.services) == 1 and not self.pools:
@@ -135,9 +140,17 @@ class Router(RouterQueue, RouterStatus):
 
     def cards(self, svc) -> frozenset:
         """The cards a model uses: every replica's engine cards and its numbered vision sidecar's."""
-        return frozenset(i for r in self.replicas_for(svc)
-                         for i in [*(getattr(r, "gpu_indices", None) or [int(getattr(r, "gpu_index", 0) or 0)]),
-                                   *([r.vision_card] if getattr(r, "vision_card", None) is not None else [])])
+        cards = set()
+        for replica in self.replicas_for(svc):
+            if getattr(replica, "backend_type", None) == "http":
+                indices = getattr(replica, "gpu_indices", None) or []
+            else:
+                # Keep the native fallback exactly as it was: an empty/missing list uses gpu_index, defaulting to 0.
+                indices = getattr(replica, "gpu_indices", None) or [int(getattr(replica, "gpu_index", 0) or 0)]
+            cards.update(int(i) for i in indices)
+            if getattr(replica, "vision_card", None) is not None:
+                cards.add(replica.vision_card)
+        return frozenset(cards)
 
     def _victims(self, svc) -> list:
         """The loaded models that end before `svc` loads: every one on a card it needs, then while the count is full
@@ -402,7 +415,10 @@ class Router(RouterQueue, RouterStatus):
             self.queue.clear()
             self.cv.notify_all()
         for svc in self.engines:
-            svc.stop()
+            try:
+                svc.stop()
+            except Exception as exc:                 # one broken stop hook must not skip the other services
+                print(f"[server] warning: could not stop {svc.model}: {exc}", file=sys.stderr, flush=True)
         with self.cv:
             self.cv.wait_for(lambda: not self._sleep_control)
         for svc in self.engines:
@@ -527,7 +543,27 @@ class Router(RouterQueue, RouterStatus):
         if primary in self.pools:
             return self._unload_pool(primary, svc, idle_for)
         if not self.multi:
-            return svc.unload(idle_for=idle_for)
+            if getattr(svc, "backend_type", None) != "http":
+                return svc.unload(idle_for=idle_for)
+            # A single-model router normally grants immediately. Claim the external model before unloading so a new
+            # request cannot slip between the busy check and the upstream stop.
+            with self.cv:
+                if self.swap is not None or self._unloading or self._sleep_control or self.busy[svc] or any(
+                        t.svc is svc for t in self.queue):
+                    return "busy"
+                if svc not in self.active:
+                    return "not loaded"
+                self._unloading = svc
+            result = None
+            try:
+                result = svc.unload(idle_for=idle_for)
+                return result
+            finally:
+                with self.cv:
+                    if result in ("unloaded", "not loaded"):
+                        self.active.pop(svc, None)
+                    self._unloading = None
+                    self.cv.notify_all()
         if not hasattr(svc.engine, "unload"):
             return "unsupported"
         claimed = False
@@ -655,18 +691,24 @@ class Router(RouterQueue, RouterStatus):
 
     def start_telemetry(self) -> None:
         """One hardware sampler over the cards of every model; the speeds are the shown model's."""
+        native = [svc for svc in self.engines if getattr(svc, "backend_type", None) != "http"]
+        if not native:
+            return
         current = getattr(self.shared, "telemetry", None)
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
             sampler = Telemetry(extra=self.telemetry_extra, active_cards=self.telemetry_cards,
                                 tick=lambda: note_peaks(self))
-            for svc in [*self.engines, self.shared]:
+            for svc in [*native, self.shared]:
+                if getattr(svc, "backend_type", None) == "http":
+                    continue
                 svc.telemetry = sampler
 
     def telemetry_cards(self):
         """Sleeping and parked engines still have a live process."""
         return sorted({i for svc in self.engines
-                       if not svc.loading and svc.loaded() and not getattr(svc.engine, "asleep", False)
+                       if getattr(svc, "backend_type", None) != "http"
+                       and not svc.loading and svc.loaded() and not getattr(svc.engine, "asleep", False)
                        and not getattr(svc.engine, "unloaded", False)
                        for i in (getattr(svc, "gpu_indices", None) or [0])})
 
@@ -702,7 +744,7 @@ class Router(RouterQueue, RouterStatus):
         victims = [v for v in (old, *more) if v is not None]
         replicas = self.replicas_for(new)
         parked = {}
-        if self.cache is not None:
+        if self.cache is not None and getattr(new, "backend_type", None) != "http":
             with self.park_lock:
                 self.prune()
                 parked = {r: self.cache.take(r) for r in replicas if r in self.cache}
@@ -716,7 +758,7 @@ class Router(RouterQueue, RouterStatus):
             print(f"[server] {f'swap {old} ->' if old else 'loading'} {new.model} ({waiting} waiting)", flush=True)
             if victims:
                 for replica in (r for v in victims for r in self.replicas_for(v)):
-                    if self.cache is not None:
+                    if self.cache is not None and getattr(replica, "backend_type", None) != "http":
                         if replica.loaded():
                             self._park(replica)
                     else:

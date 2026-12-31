@@ -141,6 +141,7 @@ class RouterQueue:
         # A forced call can release its engine slot between thinking and the tool pass. Keep later generations
         # here too until the whole turn ends, so they cannot take that slot between passes.
         wait_here = (turn.svc in self.pools or self.max_queue or self.queue_timeout
+                     or getattr(turn.svc, "backend_type", None) == "http"
                      or turn.forced or self.forced_in_flight[turn.svc])
         return not (turn.generation and turn.holds and wait_here) or any(
             self.in_flight[r] < self._replica_slots(r) for r in self.replicas_for(turn.svc))

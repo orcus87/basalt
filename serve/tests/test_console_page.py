@@ -34,7 +34,8 @@ class PageContract(unittest.TestCase):
         return set(re.findall(rf"\b{var}\.([a-z_]+)", text))
 
     def test_the_top_level_fields(self):
-        top = self.reads("M") - {"slots", "models", "swap", "startup", "loaded_requests", "replicas"}   # /slots, and the router's
+        # /slots, the router's fields, and the optional flag sent only by an external HTTP backend.
+        top = self.reads("M") - {"slots", "models", "swap", "startup", "loaded_requests", "replicas", "external"}
         self.assertTrue({"live", "engine", "history", "requests", "best", "hardware", "totals", "conversation"} <= top)
         self.assertEqual(top - set(self.m), set())
 
