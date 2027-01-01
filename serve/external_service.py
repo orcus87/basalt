@@ -160,6 +160,7 @@ class ExternalService:
         return self._loaded and not self.stopping.is_set()
 
     def load(self) -> None:
+        self.last_request_at = time.time()       # keeps the idle thread from unloading before this request starts
         if self.stopping.is_set():
             raise EngineDied("the server is stopping")
         if self.loaded():
@@ -176,7 +177,6 @@ class ExternalService:
                 self.client.wait_until_healthy(timeout=900)
                 self._loaded = True
                 self.engine.unloaded = False
-                self.last_request_at = time.time()
                 if self.on_loaded is not None:
                     self.on_loaded()
             except Exception as exc:
@@ -240,7 +240,7 @@ class ExternalService:
             with self.status_lock:
                 if self._active or self.status.get("busy") or self.status.get("queued"):
                     return "busy"
-            if idle_for is not None and self.last_request_at is not None and time.time() - self.last_request_at < idle_for:
+            if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
             self._swap_out_locked()
             return "unloaded"
@@ -283,7 +283,23 @@ class ExternalService:
             self.client.close()
 
     def start_idle_unload(self, unloader=None) -> None:
-        return None
+        """Stop the upstream after idle_unload_s without requests; the next request starts it again."""
+        if not self.idle_unload_s or not hasattr(self.engine, "unload"):
+            return
+        print(f"[server] model unloads after {self.idle_unload_s} s idle", flush=True)
+        unload = unloader or self.unload
+
+        def loop():
+            while not self.stopping.is_set():
+                time.sleep(max(1.0, min(30.0, self.idle_unload_s / 4)))
+                if self.stopping.is_set():
+                    return
+                try:
+                    unload(idle_for=self.idle_unload_s)
+                except Exception as e:                 # a failed stop hook is retried on the next round
+                    print(f"[server] warning: idle unload failed ({e})", flush=True)
+
+        threading.Thread(target=loop, daemon=True).start()
 
     def start_idle_sleep(self, announce: bool = True, name: str | None = None) -> None:
         return None
@@ -387,6 +403,7 @@ class ExternalService:
         with self.status_lock:
             self._active = max(0, self._active - 1)
             now = time.time()
+            self.last_request_at = now
             started = self._current.get("started") or now
             first = self._current.get("first_token")
             duration = max(0.0, now - started)

@@ -495,6 +495,22 @@ class HttpBackend(unittest.TestCase):
         self.assertEqual(external_args.backend, HTTP_BACKEND)
         self.assertEqual(external_words, [])
 
+    def test_http_entry_inherits_idle_unload_without_native_engine_settings(self):
+        path = conf({"engine": {"idle-unload": 1200, "kv": "int8"}, "models": [
+            {"model": "native.basalt", "alias": "native"},
+            {"alias": "external", "backend": HTTP_BACKEND},
+        ]})
+        settings = model_settings(build_parser(), ["--config", path])
+        self.assertEqual(settings[0][0].idle_unload, 1200)
+        self.assertEqual(settings[1][0].idle_unload, 1200)
+        self.assertNotIn("--kv", settings[1][3])
+
+        external_only = conf({"engine": {"idle-unload": 1200}, "models": [{"backend": HTTP_BACKEND}]})
+        (a, _, _, _), = model_settings(build_parser(), ["--config", external_only])
+        self.assertEqual(a.idle_unload, 1200)
+        (a, _, _, _), = model_settings(build_parser(), ["--config", external_only, "--idle-unload", "600"])
+        self.assertEqual(a.idle_unload, 600)
+
     def test_http_entry_rejects_native_settings(self):
         for key, value in (("kv", "int8"), ("gpu", 0), ("max-running", 2), ("model", "local.basalt"),
                            ("base", "native"), ("adapter", "v.gguf")):

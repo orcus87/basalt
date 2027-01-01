@@ -319,6 +319,43 @@ class NativeExternalSwapTests(unittest.TestCase):
 
 
 class ExternalLifecycleTests(unittest.TestCase):
+    def test_idle_unload_stops_and_reloads_the_upstream(self):
+        client = mock.Mock()
+        service = ExternalService(client, model="external")
+        service.idle_unload_s = 1
+        service._loaded = True
+        service.engine.unloaded = False
+        service.last_request_at = time.time() - 2
+        service.start_idle_unload()
+        try:
+            deadline = time.time() + 4
+            while service.loaded() and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(service.loaded())
+            client.stop.assert_called_once_with()
+            service.load()
+            self.assertTrue(service.loaded())
+            client.start.assert_called_once_with()
+        finally:
+            service.stopping.set()
+            client.close()
+
+    def test_finishing_request_restarts_the_idle_interval(self):
+        service = ExternalService(mock.Mock(), model="external")
+        service.begin_request("/v1/chat/completions")
+        service.last_request_at = 0
+        service.finish_request(path="/v1/chat/completions")
+        self.assertGreater(service.last_request_at, 0)
+
+    def test_loading_an_already_loaded_model_restarts_the_idle_interval(self):
+        client = mock.Mock()
+        service = ExternalService(client, model="external")
+        service._loaded = True
+        service.last_request_at = 0
+        service.load()
+        self.assertGreater(service.last_request_at, 0)
+        client.start.assert_not_called()
+
     def test_failed_load_cleans_up_and_stop_prevents_restart(self):
         client = mock.Mock()
         client.wait_until_healthy.side_effect = RuntimeError("not ready")

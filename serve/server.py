@@ -378,7 +378,9 @@ def build_external_model(a) -> ExternalService:
         stop_command=backend.get("stop"),
         timeout=900,
     )
-    return ExternalService(client, model=a.alias or backend["model"], gpu=backend.get("gpu"))
+    service = ExternalService(client, model=a.alias or backend["model"], gpu=backend.get("gpu"))
+    service.idle_unload_s = getattr(a, "idle_unload", 0) or 0
+    return service
 
 
 RAM_FLOOR_BEAT_MIB = 1024    # kept free above the engines' own RAM reserve while models are parked

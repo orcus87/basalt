@@ -37,6 +37,7 @@ MODEL_OPTIONS = frozenset(k for k, e in SERVER_FLAGS.items() if flag_table.facts
 # the `grammar` option when neither the file nor the command line sets it
 GRAMMAR_DEFAULT = flag_table.facts(SERVER_FLAGS["grammar"])["default"]
 HTTP_BACKEND_KEYS = frozenset({"type", "url", "model", "health", "start", "stop", "gpu"})
+HTTP_LIFECYCLE_OPTIONS = frozenset({"idle-unload"})
 HTTP_CREDENTIAL_WORDS = frozenset({"authorization", "auth", "credentials", "cookie", "headers"})
 
 
@@ -357,7 +358,7 @@ def check_http_cli(ap: argparse.ArgumentParser, cli: list[str], where: str) -> N
         if word.startswith("--"):
             flag = word.partition("=")[0]
             raise ValueError(f"{where}: native engine setting {flag} is not allowed for an HTTP backend")
-    native = ENTRY_OPTIONS | MODEL_OPTIONS
+    native = (ENTRY_OPTIONS | MODEL_OPTIONS) - HTTP_LIFECYCLE_OPTIONS
     for act in ap._actions:
         for option in act.option_strings:
             if option.startswith("--") and any(word == option or word.startswith(option + "=") for word in cli):
@@ -431,9 +432,14 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
                 for key in entry:
                     if key not in ("alias", "backend"):
                         raise ValueError(f"{where}.{key}: native model settings are not allowed for an HTTP backend")
-                if (shared_model or shared_engine) and not has_native_entries:
+                native_shared = {key: words for key, words in shared_model.items()
+                                 if key not in HTTP_LIFECYCLE_OPTIONS}
+                if (native_shared or shared_engine) and not has_native_entries:
                     raise ValueError(f'{where}: native settings in "engine" are not allowed for an HTTP backend')
                 argv = option_words(where, "alias", entry["alias"], known["alias"], here) if "alias" in entry else []
+                # Idle unload is router lifecycle, not a native engine option.  Inherit it for HTTP entries too;
+                # every other shared model/engine setting remains native-only.
+                argv += shared_model.get("idle-unload", [])
             except ValueError as e:
                 refuse(e)
                 backend = entry.get("backend") if isinstance(entry.get("backend"), dict) else None
