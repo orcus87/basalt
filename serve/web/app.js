@@ -135,7 +135,7 @@ observeMap(() => active, () => { if (M) draw(); });
 
 /* ---- tabs: Requests | Stats | Slots | Hardware | Logs (keys 1-5 and L; #tab=req|stats|slots|hw|logs opens one) ---- */
 const TABS = ["req", "stats", "slots", "hw", "logs"];
-const tabsFor = () => M && M.external ? ["req", "stats"] : TABS;
+const tabsFor = () => M && M.external ? ["req", "stats", "hw"] : TABS;
 const fromHash = (/tab=(\w+)/.exec(location.hash) || [])[1];
 let tab = (t => TABS.includes(t) ? t : "req")(fromHash || storeGet("basalt.tab3"));
 function setTab(t) {
@@ -160,7 +160,7 @@ function drawTabs(live, reqs, slots, total, G) {
     ["slots", BTI18N.t('tabs.slots'), active ? (total > 1 ? BTI18N.t('tabs.activeOf', { active, total }) : BTI18N.t('tabs.oneActive')) : total > 1 ? "" : BTI18N.t('tabs.oneSlot'), active ? "hot" : ""],
     ["hw", BTI18N.t('tabs.hardware'), G.length ? BTI18N.t(G.length === 1 ? 'tabs.gpuOne' : 'tabs.gpus', { n: G.length }) : "", ""],
     ["logs", BTI18N.t('tabs.logs'), warnCount ? BTI18N.t('tabs.warnBadge', { n: warnCount }) : logCount ? fmt(logCount) : "", warnCount ? "warn" : ""]];
-  const visible = M && M.external ? T.filter(t => t[0] === "req" || t[0] === "stats") : T;
+  const visible = T.filter(t => tabsFor().includes(t[0]));
   html($("#tabs"), visible.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
     + `<span>${esc(t[1])}</span>${t[2] ? `<em class="${t[3]}">${esc(t[2])}</em>` : ""}</button>`).join(""));
   if (!(M && M.external)) title($("#tabs").lastElementChild, warnCount ? BTI18N.t('tabs.logLinesWarnings', { n: fmt(logCount), warnings: warnCount }) : BTI18N.t('tabs.logLines', { n: fmt(logCount) }));
@@ -261,9 +261,19 @@ function labelledBar(parts, T, px) {
 }
 // the expert slots, the KV cache (when the engine says) and the rest in use: weights, workspaces, other processes
 const VP = () => [["experts", BTI18N.t('ui.experts'), "var(--t-vram)"], ["kv", "KV", "var(--glass)"], ["other", BTI18N.t('ui.other'), "var(--fg-2)"]];
-function vramSplit(g, px) {
-  const v = g.vram_parts, T = g.mem_total || 1;
-  if (!v) return bar(g.mem_used / T);
+function vramSplit(g, px, external = false) {
+  const T = g.mem_total || 1;
+  if (external && g.vram_components) {
+    const c = g.vram_components;
+    const total = g.mem_total || Object.values(c).reduce((t, v) => t + (num(v) ? v : 0), 0) || 1;
+    const parts = [
+      ["Dense", "var(--t-vram)", c.dense], ["Slab", "var(--glass)", c.slab],
+      ["KV", "var(--glass)", c.kv], [BTI18N.t('hardware.free'), "var(--basalt-800)", c.free],
+    ].filter(p => num(p[2]) && p[2] > 0);
+    if (parts.length) return labelledBar(parts, total, px);
+  }
+  const v = g.vram_parts;
+  if (!v) return bar(num(g.mem_used) && num(g.mem_total) && g.mem_total > 0 ? g.mem_used / T : 0);
   const parts = VP().filter(p => v[p[0]] > 0).map(p => [p[1], p[2], v[p[0]]]).concat([[BTI18N.t('hardware.free'), "var(--basalt-800)", Math.max(0, T - g.mem_used)]]);
   return labelledBar(parts, T, px);
 }
@@ -279,15 +289,49 @@ function gpuDetail(g) {
     [esc(BTI18N.t('hardware.trafficIn')), mb(g.pcie_rx_mb)], [esc(BTI18N.t('hardware.trafficOut')), mb(g.pcie_tx_mb)],
     when(held, [esc(BTI18N.t('hardware.expertsHeld')), fmt(held)]), when(thr, [esc(BTI18N.t('hardware.throttling')), thr || esc(BTI18N.t('hardware.throttleNone'))])]);
 }
-function gpuRich(g, h, name, cls) {
+function gpuRich(g, h, name, cls, external = false) {
   return `<div class="gpu ${cls}"><div class="gh"><span class="gn">${esc(name)}</span><span class="gm">${gpuMeta(g)}</span></div>`
     + `<div class="gch3">${sbLoad(tail(h.util), g.util)}${sbPower(tail(h.power), g.power, g.power_limit)}${sbTemp(tail(h.temp), g.temp)}</div>`
-    + `<section class="vb"><h4>${esc(BTI18N.t('hardware.vram'))} <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB</span></h4>${vramSplit(g, cls === "one" ? 960 : 455)}</section>${gpuDetail(g)}</div>`;
+    + `<section class="vb"><h4>${esc(BTI18N.t('hardware.vram'))} <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB</span></h4>${vramSplit(g, cls === "one" ? 960 : 455, external)}</section>${gpuDetail(g)}</div>`;
 }
 function gpuFoot(g) {
   const sm = g.sm_clock, h2d = g.h2d_gbps, held = g.expert_slots;
   return [num(sm) ? `${fmt(sm)} MHz` : "", num(h2d) ? `${h2d} GB/s` : "", num(held) ? big(held) : ""].filter(Boolean).join(" · ");
 }
+
+function externalSys(hw, st) {
+  const cpuSource = hw.cpu_source || (hw.local_telemetry ? "basalt" : "upstream");
+  const cpuLabel = cpuSource === "basalt" ? "Basalt" : "Upstream";
+  const cpuRatio = num(hw.cpu) ? clamp(hw.cpu / 100, 0, 1) : 0;
+  const cpuText = num(hw.cpu) ? `${Math.round(hw.cpu)}%` : "-";
+  const cores = num(hw.cpu_cores_used) && num(hw.cpu_cores_total)
+    ? [esc("Physical cores"), `${fmt(hw.cpu_cores_used)} / ${fmt(hw.cpu_cores_total)}`] : null;
+  const threads = !cores && num(hw.cpu_threads) ? [esc("Threads"), fmt(hw.cpu_threads)] : null;
+  const arena = hw.local_telemetry && num(hw.upstream_ram_used)
+    ? [esc("RAM arena"), `${gib(hw.upstream_ram_used)} / ${gib(hw.upstream_ram_total)} <span class="u">GiB</span>`] : null;
+  const available = num(hw.ram_available)
+    ? [esc(BTI18N.t('hardware.available')), `${gib(hw.ram_available)} <span class="u">GiB</span>`] : null;
+  const kernel = st.cpu_kernel ? [esc("CPU kernel"), esc(st.cpu_kernel)] : null;
+  const arch = st.gpu_arch ? [esc("GPU arch"), esc(st.gpu_arch)] : null;
+  const up = num(hw.uptime_s) ? esc(dur(hw.uptime_s * 1000)) : esc(uptime());
+  const ratio = num(hw.ram_used) && num(hw.ram_total) && hw.ram_total > 0 ? hw.ram_used / hw.ram_total : 0;
+  return `<div class="blk"><h4 title="${esc(st.cpu_kernel || st.cpu_name || "")}">${esc(shortCpu(st.cpu_name) || "CPU")} · ${esc(cpuLabel)}</h4><div class="srow"><span>${esc(BTI18N.t('hardware.load'))}</span><b>${esc(cpuText)}</b></div>${bar(cpuRatio)}${cells([cores, threads])}</div>`
+    + `<div class="blk"><h4>${esc(hw.ram_label || "RAM")} <span>${gib(hw.ram_used)} / ${gib(hw.ram_total)} GiB</span></h4>${bar(ratio)}</div>`
+    + cells([arena, available, kernel, arch, [esc(BTI18N.t('hardware.uptime')), up]]);
+}
+
+function drawExternalHw(hw, st, hist) {
+  gid = 0;
+  const G = hw.gpus || [], H = Object.fromEntries((hist.gpus || []).map(x => [x.index, x]));
+  const named = Object.fromEntries((st.gpus || []).map(g => [g.index, shortGpu(g.name)]));
+  const title = g => `GPU ${g.index} · ${named[g.index] || "GPU"}`;
+  const gpus = !G.length ? `<div class="empty">${esc(BTI18N.t('hardware.noGpuReadings'))}</div>`
+    : G.length > 4 ? `<div class="gtab">${sbTable(G, G.map(g => H[g.index] || {}), title)}</div>`
+    : G.length <= 2 ? `<div class="gpus rich n${G.length}">${G.map(g => gpuRich(g, H[g.index] || {}, title(g), G.length === 1 ? "one" : "two", true)).join("")}</div>`
+    : `<div class="gpus n${G.length}">${G.map(g => sbGpu(g, H[g.index] || {}, title(g), named[g.index], gpuFoot(g))).join("")}</div>`;
+  html($("#p-hw"), `<div class="hw"><div class="hw-g">${gpus}</div><div class="hw-s">${externalSys(hw, st)}</div></div>`);
+}
+
 function drawHw(hw, st, hist, eng) {
   gid = 0;
   const G = hw.gpus || [], H = Object.fromEntries((hist.gpus || []).map(x => [x.index, x]));
@@ -389,7 +433,7 @@ function scheduleDraw() {
 }
 function draw() {
   if (!M || !active || document.hidden) return;
-  if (M.external && !["req", "stats"].includes(tab)) tab = "req";
+  if (M.external && !["req", "stats", "hw"].includes(tab)) tab = "req";
   const live = M.live || {}, eng = M.engine || {}, hist = M.history || {}, reqs = M.requests || [];
   const external = !!M.external;
   const total = external ? 1 : (live.slots || {}).total || 1, slots = external ? [] : M.slots || [];
@@ -412,7 +456,10 @@ function draw() {
   if (tab === "req") drawReq(live, listed, total);
   else if (tab === "stats") drawStats(live, reqs);
   else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total, pool, M.replicas || []);
-  else if (tab === "hw") drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
+  else if (tab === "hw") {
+    if (external) drawExternalHw(M.hardware || {}, M.hardware_static || {}, hist);
+    else drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
+  }
 }
 
 /* ---- logs: a level class per line, a warning count, the footer ticker, a filter ---- */

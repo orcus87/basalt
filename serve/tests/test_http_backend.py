@@ -431,7 +431,9 @@ class HTTPBackendClientTests(unittest.TestCase):
             "totals": {"requests": 7, "prompt_tokens": 1000, "cached_tokens": 800, "gen_tokens": 70,
                        "prefill_s": 2.5, "gen_s": 1.25, "avg_decode_tps": 56, "cache_hit_pct": 80},
             "cache": {"live_tokens": 100, "ctx_used_pct": 12.5, "disk_used_mb": 10},
-            "tiers": {"vram_hit_pct": 90, "ram_hit_pct": 8, "ssd_hit_pct": 2},
+            "tiers": {"vram_hit_pct": 90, "ram_hit_pct": 8, "ssd_hit_pct": 2, "cpu_kernel": "AVX-512"},
+            "guardrails": {"ram_limit_gib": 32, "ram_avail_gib": 4.5, "cpu_used_pct": 75,
+                           "phys_cores_used": 6, "phys_cores_total": 8},
         })
         self.assertEqual(snapshot["live"]["prefill_done"], 50)
         self.assertEqual(snapshot["live"]["prefill_total"], 100)
@@ -445,6 +447,9 @@ class HTTPBackendClientTests(unittest.TestCase):
         self.assertEqual(snapshot["upstream"]["ctx_max"], 524288)
         self.assertEqual(snapshot["upstream"]["cache"]["live_tokens"], 100)
         self.assertEqual(snapshot["upstream"]["tiers"]["vram_hit_pct"], 90)
+        self.assertEqual(snapshot["upstream"]["tiers"]["cpu_kernel"], "AVX-512")
+        self.assertEqual(snapshot["upstream"]["guardrails"]["phys_cores_used"], 6)
+        self.assertEqual(snapshot["upstream"]["guardrails"]["ram_avail_gib"], 4.5)
 
     def test_close_is_idempotent_and_later_requests_use_fresh_connections(self):
         self.client.close()

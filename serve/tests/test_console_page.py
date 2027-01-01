@@ -656,7 +656,17 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   const GiB = 1024 ** 3;
   drawHw({ gpus: [], cpu: 25, cpu_ccd: [42.4, null, 0], ram_used: 60 * GiB, ram_total: 64 * GiB,
     ram_parts: { experts: 20 * GiB, other: 40 * GiB, page_cache: 16 * GiB } }, { gpus: [], cpu_name: "Test" }, { gpus: [] }, {});
-  globalThis.out = { tab, apiKey: apiKey(), hwHtml: $("#p-hw").innerHTML };`, ctx);
+  const nativeHwHtml = $("#p-hw").innerHTML;
+  drawExternalHw({ gpus: [{ index: 0, mem_used: 12 * GiB, mem_total: 16 * GiB, util: 55,
+    vram_components: { dense: 2 * GiB, slab: 3 * GiB, kv: 1 * GiB, free: 4 * GiB } }],
+    cpu: 25, cpu_source: "basalt", cpu_cores_used: 6, cpu_cores_total: 8, ram_used: 10 * GiB, ram_total: 32 * GiB,
+    ram_available: 4 * GiB, upstream_ram_used: 10 * GiB, upstream_ram_total: 32 * GiB,
+    local_telemetry: true, ram_label: "RAM", uptime_s: 12 },
+    { gpus: [{ index: 0, name: "NVIDIA Test GPU", bus: null }], cpu_kernel: "AVX-512", gpu_arch: "sm_120" }, { gpus: [] });
+  M = { external: true };
+  drawTabs({ queued: 0 }, [], [], 1, [{ index: 0 }]);
+  globalThis.out = { tab, apiKey: apiKey(), hwHtml: nativeHwHtml, externalHwHtml: $("#p-hw").innerHTML,
+    externalTabsHtml: $("#tabs").innerHTML };`, ctx);
 process.stdout.write(JSON.stringify(ctx.out));
 """
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
@@ -674,8 +684,20 @@ process.stdout.write(JSON.stringify(ctx.out));
         self.assertIn("<span>CCD 2</span>", o["hwHtml"])
         self.assertIn("<b>0%</b>", o["hwHtml"])
         self.assertEqual(re.findall(r'title="([^"]+ [\d.]+ GiB)"', o["hwHtml"]),
-                         ["Experts 20.0 GiB", "Other 40.0 GiB", "Available 4.0 GiB"])
+                          ["Experts 20.0 GiB", "Other 40.0 GiB", "Available 4.0 GiB"])
         self.assertIn("<dt>Page cache</dt><dd>16.0", o["hwHtml"])
+        self.assertIn("Dense", o["externalHwHtml"])
+        self.assertIn("Slab", o["externalHwHtml"])
+        self.assertIn("RAM arena", o["externalHwHtml"])
+        self.assertIn("Physical cores", o["externalHwHtml"])
+        self.assertIn("55%", o["externalHwHtml"])
+        self.assertIn("CPU · Basalt", o["externalHwHtml"])
+        self.assertIn("<b>25%</b>", o["externalHwHtml"])
+        self.assertNotIn("Experts", o["externalHwHtml"])
+        self.assertNotIn("experts", o["externalHwHtml"])
+        self.assertIn('data-t="hw"', o["externalTabsHtml"])
+        self.assertNotIn('data-t="slots"', o["externalTabsHtml"])
+        self.assertNotIn('data-t="logs"', o["externalTabsHtml"])
 
     def test_pricing_dialog_save_button_submits_form(self):
         if not NODE:

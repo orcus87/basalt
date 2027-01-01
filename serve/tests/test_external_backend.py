@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from serve.engine.errors import EngineDied, EngineStartError
@@ -204,6 +205,74 @@ class ExternalBackendIntegration(unittest.TestCase):
         self.assertEqual(metrics["totals"]["source"], "upstream")
         self.assertEqual(metrics["engine"]["max_context"], 524288)
         self.assertEqual(metrics["upstream"]["device"], "GPU")
+
+    def test_hardware_combines_basalt_telemetry_and_upstream_fallback(self):
+        gib = 1024 ** 3
+        client = mock.Mock()
+        client.metrics_snapshot.return_value = {
+            "upstream": {
+                "device": "NVIDIA Test GPU", "gpu_arch": "sm_120", "uptime_s": 12,
+                "tiers": {"vram_total_gb": 16, "vram_free_gb": 4, "vram_used_gb": 12,
+                          "vram_dense_gb": 2, "vram_slab_gb": 3, "kv_gb": 1,
+                          "ram_arena_gb": 10, "cpu_threads": 6, "cpu_kernel": "AVX-512"},
+                "guardrails": {"ram_limit_gib": 32, "ram_avail_gib": 4, "cpu_used_pct": 75,
+                               "phys_cores_used": 6, "phys_cores_total": 8},
+            },
+            "history": {},
+        }
+        service = ExternalService(client, model="external", gpu=0)
+        service._loaded = True
+        telemetry = mock.Mock()
+        telemetry.snapshot.return_value = {
+            "now": {"gpus": [{"index": 0, "mem_used": 8 * gib, "mem_total": 16 * gib, "util": 55}],
+                    "cpu": 25, "ram_used": 20 * gib, "ram_total": 64 * gib, "ram_cached": 5 * gib},
+            "static": {"gpus": [{"index": 0, "name": "NVIDIA Test GPU", "bus": None}], "cpu_name": "Test CPU"},
+            "history": {"gpus": [{"index": 0, "util": [55]}]},
+        }
+        service.telemetry = telemetry
+        self.addCleanup(service.close)
+        metrics = service.metrics()
+        hardware = metrics["hardware"]
+        self.assertTrue(hardware["local_telemetry"])
+        self.assertEqual(hardware["cpu_source"], "basalt")
+        self.assertEqual(hardware["gpus"][0]["util"], 55)
+        self.assertEqual(hardware["gpus"][0]["vram_components"]["dense"], 2 * gib)
+        self.assertIsNone(hardware["gpus"][0]["vram_parts"])
+        self.assertIsNone(hardware["ram_parts"])
+        self.assertEqual(hardware["ram_used"], 20 * gib)
+        self.assertEqual(hardware["upstream_ram_used"], 10 * gib)
+        self.assertEqual(hardware["cpu"], 25)
+        self.assertEqual(hardware["cpu_cores_used"], 6)
+        self.assertEqual(metrics["hardware_static"]["cpu_kernel"], "AVX-512")
+        self.assertEqual(metrics["history"]["gpus"], [{"index": 0, "util": [55]}])
+
+        remote = ExternalService(client, model="remote")
+        self.addCleanup(remote.close)
+        remote_hardware = remote.metrics()["hardware"]
+        self.assertFalse(remote_hardware["local_telemetry"])
+        self.assertEqual(remote_hardware["cpu_source"], "upstream")
+        self.assertEqual(remote_hardware["gpus"][0]["mem_used"], 12 * gib)
+        self.assertEqual(remote_hardware["ram_used"], 10 * gib)
+        self.assertEqual(remote_hardware["cpu"], 75)
+
+    def test_router_samples_only_local_external_gpus(self):
+        local = SimpleNamespace(backend_type="http", gpu_indices=[0], loading=False, loaded=lambda: True,
+                                engine=SimpleNamespace(asleep=False, unloaded=False))
+        remote = SimpleNamespace(backend_type="http", gpu_indices=[], loading=False, loaded=lambda: True,
+                                 engine=SimpleNamespace(asleep=False, unloaded=False))
+        router = SimpleNamespace(engines=[local, remote])
+        self.assertEqual(Router.telemetry_cards(router), [0])
+
+    def test_external_only_router_starts_local_telemetry(self):
+        local = SimpleNamespace(backend_type="http", gpu_indices=[0])
+        shared = SimpleNamespace(telemetry=None)
+        router = SimpleNamespace(engines=[local], shared=shared,
+                                 telemetry_extra=lambda: {}, telemetry_cards=lambda: [0])
+        with mock.patch("serve.util.telemetry.Telemetry") as telemetry_type:
+            sampler = telemetry_type.return_value
+            Router.start_telemetry(router)
+        self.assertIs(local.telemetry, sampler)
+        self.assertIs(shared.telemetry, sampler)
 
     def test_ui_state_publishes_external_frame(self):
         state = UIState(self.router)

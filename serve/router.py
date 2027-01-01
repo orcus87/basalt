@@ -702,26 +702,27 @@ class Router(RouterQueue, RouterStatus):
 
     def start_telemetry(self) -> None:
         """One hardware sampler over the cards of every model; the speeds are the shown model's."""
-        native = [svc for svc in self.engines if getattr(svc, "backend_type", None) != "http"]
-        if not native:
+        sampled = [svc for svc in self.engines
+                   if getattr(svc, "backend_type", None) != "http" or getattr(svc, "gpu_indices", None)]
+        if not sampled:
             return
         current = getattr(self.shared, "telemetry", None)
         if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
             sampler = Telemetry(extra=self.telemetry_extra, active_cards=self.telemetry_cards,
                                 tick=lambda: note_peaks(self))
-            for svc in [*native, self.shared]:
-                if getattr(svc, "backend_type", None) == "http":
+            for svc in [*sampled, self.shared]:
+                if getattr(svc, "backend_type", None) == "http" and not getattr(svc, "gpu_indices", None):
                     continue
                 svc.telemetry = sampler
 
     def telemetry_cards(self):
         """Sleeping and parked engines still have a live process."""
         return sorted({i for svc in self.engines
-                       if getattr(svc, "backend_type", None) != "http"
+                       if (getattr(svc, "backend_type", None) != "http" or getattr(svc, "gpu_indices", None))
                        and not svc.loading and svc.loaded() and not getattr(svc.engine, "asleep", False)
                        and not getattr(svc.engine, "unloaded", False)
-                       for i in (getattr(svc, "gpu_indices", None) or [0])})
+                        for i in (getattr(svc, "gpu_indices", None) or [0])})
 
     def telemetry_extra(self) -> dict:
         """The speeds the hardware history records: the shown model's, summed with every other loaded model's."""

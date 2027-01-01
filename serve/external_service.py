@@ -13,6 +13,7 @@ import threading
 import time
 
 from serve.engine.errors import EngineDied, EngineStartError
+from serve.engine.console import hardware_view
 from serve.monitor import Monitor
 from serve.prometheus import PromStats
 from serve.service_core import Outcome, ServiceCore
@@ -618,8 +619,113 @@ class ExternalService:
     def prom_snapshot(self) -> dict:
         return self.prom.snapshot()
 
+    @staticmethod
+    def _gib_bytes(value):
+        number = ExternalService._number(value)
+        return int(number * 1024 ** 3) if number is not None else None
+
+    def _external_hardware(self, snapshot, tel):
+        """Combine local Basalt telemetry with the upstream's component breakdown.
+
+        Native expert/KV partitions are deliberately not inferred here.  Local telemetry supplies the machine's
+        general readings when this backend has a local GPU; upstream supplies component values when it exposes them.
+        """
+        upstream = snapshot.get("upstream", {}) if isinstance(snapshot, dict) else {}
+        if not isinstance(upstream, dict):
+            upstream = {}
+        tiers = upstream.get("tiers", {}) if isinstance(upstream.get("tiers"), dict) else {}
+        guardrails = upstream.get("guardrails", {}) if isinstance(upstream.get("guardrails"), dict) else {}
+        tel = tel if isinstance(tel, dict) else {}
+        local = getattr(self, "telemetry", None) is not None
+
+        total = self._gib_bytes(tiers.get("vram_total_gb"))
+        free = self._gib_bytes(tiers.get("vram_free_gb"))
+        used = self._gib_bytes(tiers.get("vram_used_gb"))
+        if used is None and total is not None and free is not None:
+            used = max(0, total - free)
+        if free is None and total is not None and used is not None:
+            free = max(0, total - used)
+        dense = self._gib_bytes(tiers.get("vram_dense_gb"))
+        slab = self._gib_bytes(tiers.get("vram_slab_gb"))
+        kv = self._gib_bytes(tiers.get("kv_gb"))
+        components = {"dense": dense, "slab": slab, "kv": kv, "free": free}
+        if all(value is None for value in components.values()):
+            components = None
+
+        ram_used = self._gib_bytes(tiers.get("ram_arena_gb"))
+        ram_limit = self._gib_bytes(guardrails.get("ram_limit_gib"))
+        ram_available = self._gib_bytes(guardrails.get("ram_avail_gib"))
+        cores_used = ExternalService._number(guardrails.get("phys_cores_used"))
+        cores_total = ExternalService._number(guardrails.get("phys_cores_total"))
+        threads = ExternalService._number(tiers.get("cpu_threads"))
+        if cores_used is None:
+            cores_used = threads
+        cpu = ExternalService._number(guardrails.get("cpu_used_pct"))
+        if cpu is None and cores_used is not None and cores_total:
+            cpu = 100 * cores_used / cores_total
+        uptime = ExternalService._number(upstream.get("uptime_s"))
+        device = upstream.get("device")
+        gpu_arch = upstream.get("gpu_arch")
+        cpu_kernel = tiers.get("cpu_kernel")
+        has_upstream = any(value is not None for value in (
+            device, gpu_arch, cpu_kernel, total, free, used, dense, slab, kv,
+            ram_used, ram_limit, ram_available, cpu, cores_used, cores_total, threads, uptime,
+        ))
+        if not local and not has_upstream:
+            return {"gpus": []}, {}
+
+        if local:
+            now = tel.get("now", {}) if isinstance(tel.get("now"), dict) else {}
+            static = tel.get("static", {}) if isinstance(tel.get("static"), dict) else {}
+            # Empty native facts mean no expert/KV partitions are invented for an HTTP service.
+            hardware = hardware_view(now, static, {}, {}, [])
+            hardware["ram_parts"] = None
+            hardware_static = dict(static)
+        else:
+            hardware, hardware_static = {"gpus": []}, {}
+
+        gpu_index = self.gpu_indices[0] if self.gpu_indices else 0
+        gpus = hardware.setdefault("gpus", [])
+        target = next((g for g in gpus if g.get("index") == gpu_index), None)
+        if target is None and not gpus and (device or total is not None or used is not None or components):
+            target = {"index": gpu_index, "mem_used": used, "mem_total": total}
+            gpus.append(target)
+        if target is not None and components is not None:
+            target["vram_components"] = components
+        if target is not None and device:
+            rows = hardware_static.setdefault("gpus", [])
+            row = next((g for g in rows if g.get("index") == gpu_index), None)
+            if row is None:
+                rows.append({"index": gpu_index, "name": device, "bus": None})
+            elif not row.get("name"):
+                row["name"] = device
+
+        # Keep upstream component values separate from the host's general RAM reading.
+        hardware["local_telemetry"] = local
+        hardware["cpu_source"] = "basalt" if local else "upstream"
+        hardware["ram_label"] = "RAM" if local else "RAM arena"
+        for key, value in {
+            "cpu_cores_used": cores_used, "cpu_cores_total": cores_total, "cpu_threads": threads,
+            "ram_available": ram_available, "upstream_ram_used": ram_used,
+            "upstream_ram_total": ram_limit, "uptime_s": uptime,
+        }.items():
+            if value is not None:
+                hardware[key] = value
+        if not local:
+            for key, value in (("cpu", cpu), ("ram_used", ram_used), ("ram_total", ram_limit)):
+                if value is not None:
+                    hardware[key] = value
+        if cpu_kernel is not None:
+            hardware_static["cpu_kernel"] = cpu_kernel
+        if gpu_arch is not None:
+            hardware_static["gpu_arch"] = gpu_arch
+        return hardware, hardware_static
+
     def metrics(self, include_slots: bool = False) -> dict:
         snapshot = self._upstream_snapshot()
+        tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else None
+        if not isinstance(tel, dict):
+            tel = {"now": {}, "history": {}, "static": {}}
         run = self.run_state(snapshot)
         decode, prefill = self._upstream_speed(snapshot)
         upstream = snapshot.get("upstream", {}) if isinstance(snapshot, dict) else {}
@@ -658,12 +764,16 @@ class ExternalService:
                     self.best["prefill"] = {"tok_s": upstream_best["prefill_tok_s_mean"], "id": "upstream",
                                             "time": self.started_at, "read_tokens": 0}
         upstream_history = snapshot.get("history", {}) if isinstance(snapshot, dict) else {}
+        if not isinstance(upstream_history, dict):
+            upstream_history = {}
+        local_history = tel.get("history", {}) if isinstance(tel.get("history"), dict) else {}
         speed_history = {
+            **local_history,
             "tok_s": upstream_history.get("tok_s") or [round(x[1], 2) if x[1] is not None else None for x in samples],
             "prefill_tok_s_mean": upstream_history.get("prefill_tok_s_mean") or
                                   [round(x[2], 2) if x[2] is not None else None for x in samples],
             "slot_tok_s": [[round(x[1], 2) if x[1] is not None else None] for x in samples],
-            "gpus": [],
+            "gpus": local_history.get("gpus", []),
         }
         with self.status_lock:
             requests = list(self.history)[::-1][:12]
@@ -695,6 +805,7 @@ class ExternalService:
                 engine[key] = upstream[key]
         if upstream.get("model"):
             engine["backend_model"] = upstream["model"]
+        hardware, hardware_static = self._external_hardware(snapshot, tel)
         result = {
             "external": True,
             "engine": engine,
@@ -707,8 +818,8 @@ class ExternalService:
             "started": int(self.started_at),
             "totals": totals,
             "conversation": {},
-            "hardware": {"gpus": []},
-            "hardware_static": {},
+            "hardware": hardware,
+            "hardware_static": hardware_static,
             "history": speed_history,
         }
         if upstream:

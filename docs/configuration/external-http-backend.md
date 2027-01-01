@@ -69,7 +69,7 @@ When the upstream exposes `/api/stats`, Basalt polls it with a bounded timeout a
 - last and best request speeds, speed history, totals, cache hit rate, and average decode;
 - context size, device/GPU, uptime, version/commit, and cache/tier metadata.
 
-Local request usage and SSE timestamps provide a fallback when upstream stats are unavailable. The external console exposes the Requests and Stats tabs; native-only Experts, Slots, Hardware, and Logs panels stay hidden.
+Local request usage and SSE timestamps provide a fallback when upstream stats are unavailable. For a backend with a local GPU, the Hardware tab combines Basalt's own GPU/CPU/RAM telemetry with upstream component readings (VRAM dense/slab/KV, RAM arena, and CPU cores). Remote backends show only the hardware values supplied by their upstream. Native-only Experts, Slots, and Logs panels stay hidden; external Hardware does not invent expert partitions.
 
 ## Current limits
 

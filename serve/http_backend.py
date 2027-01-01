@@ -496,6 +496,7 @@ class HTTPBackendClient:
         totals = stats.get("totals") if isinstance(stats.get("totals"), Mapping) else {}
         cache = stats.get("cache") if isinstance(stats.get("cache"), Mapping) else {}
         tiers = stats.get("tiers") if isinstance(stats.get("tiers"), Mapping) else {}
+        guardrails = stats.get("guardrails") if isinstance(stats.get("guardrails"), Mapping) else {}
         last_decode = _ratio(last.get("gen_tokens"), last.get("gen_s"))
         if last_decode is None:
             last_decode = _number(last.get("decode_tps"))
@@ -566,8 +567,14 @@ class HTTPBackendClient:
             upstream["tiers"] = {key: tiers[key] for key in (
                 "n_managed", "vram_slots", "ram_slots", "ssd_slots", "vram_hit_pct", "ram_hit_pct", "ssd_hit_pct",
                 "promotions", "evictions", "ram_arena_gb", "vram_dense_gb", "vram_slab_gb", "kv_gb",
-                "vram_used_gb", "vram_free_gb", "vram_total_gb", "cpu_threads",
+                "vram_used_gb", "vram_free_gb", "vram_total_gb", "cpu_threads", "cpu_kernel",
             ) if key in tiers}
+        if guardrails:
+            upstream["guardrails"] = {key: _number(guardrails[key]) for key in (
+                "ram_limit_gib", "ram_used_pct", "ram_hard_gib", "ram_soft_gib", "ram_avail_gib",
+                "vram_hard_mb", "vram_soft_mb", "cpu_hard_pct", "cpu_soft_pct", "cpu_used_pct",
+                "phys_cores_used", "phys_cores_total",
+            ) if key in guardrails}
         if upstream:
             result["upstream"] = upstream
         return result
