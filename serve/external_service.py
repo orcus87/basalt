@@ -767,11 +767,13 @@ class ExternalService:
         if not isinstance(upstream_history, dict):
             upstream_history = {}
         local_history = tel.get("history", {}) if isinstance(tel.get("history"), dict) else {}
+        local_decode = [round(x[1], 2) if x[1] is not None else None for x in samples]
+        local_prefill = [round(x[2], 2) if x[2] is not None else None for x in samples]
+        # Upstream history is request-based; keep Basalt's time series after requests finish too.
         speed_history = {
             **local_history,
-            "tok_s": upstream_history.get("tok_s") or [round(x[1], 2) if x[1] is not None else None for x in samples],
-            "prefill_tok_s_mean": upstream_history.get("prefill_tok_s_mean") or
-                                  [round(x[2], 2) if x[2] is not None else None for x in samples],
+            "tok_s": local_decode if samples else (upstream_history.get("tok_s") or []),
+            "prefill_tok_s_mean": local_prefill if samples else (upstream_history.get("prefill_tok_s_mean") or []),
             "slot_tok_s": [[round(x[1], 2) if x[1] is not None else None] for x in samples],
             "gpus": local_history.get("gpus", []),
         }

@@ -206,6 +206,45 @@ class ExternalBackendIntegration(unittest.TestCase):
         self.assertEqual(metrics["engine"]["max_context"], 524288)
         self.assertEqual(metrics["upstream"]["device"], "GPU")
 
+    def test_live_speed_history_precedes_stale_upstream_history(self):
+        client = mock.Mock()
+        client.metrics_snapshot.return_value = {
+            "live": {"tok_s": 123.4, "prefill_tok_s_mean": 0},
+            "upstream": {"state": "generating"},
+            "history": {"tok_s": [10.0], "prefill_tok_s_mean": [20.0]},
+        }
+        service = ExternalService(client, model="external")
+        self.addCleanup(service.close)
+        service._loaded = True
+        service.begin_request("/v1/chat/completions")
+        service.first_token()
+
+        generating = service.metrics()
+        self.assertEqual(generating["history"]["tok_s"], [123.4])
+        self.assertEqual(generating["history"]["prefill_tok_s_mean"], [None])
+
+        client.metrics_snapshot.return_value = {
+            "live": {"tok_s": 0, "prefill_tok_s_mean": 1200},
+            "upstream": {"state": "prefilling"},
+            "history": {"tok_s": [10.0], "prefill_tok_s_mean": [20.0]},
+        }
+        service._stats_at = 0
+        prefilling = service.metrics()
+        self.assertEqual(prefilling["history"]["tok_s"], [123.4, None])
+        self.assertEqual(prefilling["history"]["prefill_tok_s_mean"], [None, 1200.0])
+
+        service.finish_request(path="/v1/chat/completions", prompt_tokens=100, cached_tokens=20,
+                               completion_tokens=10)
+        client.metrics_snapshot.return_value = {
+            "live": {"tok_s": 0, "prefill_tok_s_mean": 0},
+            "upstream": {"state": "ready"},
+            "history": {"tok_s": [10.0], "prefill_tok_s_mean": [20.0]},
+        }
+        service._stats_at = 0
+        idle = service.metrics()
+        self.assertEqual(idle["history"]["tok_s"], [123.4, None, 0.0])
+        self.assertEqual(idle["history"]["prefill_tok_s_mean"], [None, 1200.0, 0.0])
+
     def test_hardware_combines_basalt_telemetry_and_upstream_fallback(self):
         gib = 1024 ** 3
         client = mock.Mock()
