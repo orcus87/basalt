@@ -399,13 +399,15 @@ class HTTPBackendClientTests(unittest.TestCase):
             stream.close()
             self.upstream.cancel_release.set()
 
-    def test_metrics_snapshot_maps_only_generic_speed_fields(self):
+    def test_metrics_snapshot_maps_speed_and_upstream_metadata(self):
         snapshot = self.client.metrics_snapshot()
-        self.assertEqual(set(snapshot), {"live", "last", "best", "history"})
-        self.assertEqual(snapshot["live"], {"tok_s": 148.2, "prefill_tok_s_mean": 3157.9})
+        self.assertEqual(set(snapshot), {"live", "last", "best", "history", "upstream"})
+        self.assertEqual(snapshot["live"], {"tok_s": 148.2, "prefill_tok_s_mean": 3157.9,
+                                            "generated": 120.0, "gen_s": 0.81})
         self.assertAlmostEqual(snapshot["last"]["decode_tok_s"], 256 / 1.68)
         self.assertEqual(snapshot["best"], {"tok_s": 172.6, "prefill_tok_s_mean": 3515.0})
         self.assertEqual(snapshot["history"], {"tok_s": [120.1, 145.3], "prefill_tok_s_mean": [1800.0, 3150.2]})
+        self.assertEqual(snapshot["upstream"], {"state": "generating", "device": "not part of the generic speed snapshot"})
         self.assertNotIn("device", snapshot)
 
         fallback = HTTPBackendClient.map_nimblechonk_stats({
@@ -416,6 +418,33 @@ class HTTPBackendClientTests(unittest.TestCase):
         self.assertEqual(fallback["live"]["prefill_tok_s_mean"], 50)
         self.assertEqual(fallback["last"]["decode_tok_s"], 42.5)
         self.assertEqual(fallback["history"]["tok_s"], [1.0])
+
+    def test_metrics_snapshot_preserves_live_prefill_and_upstream_totals(self):
+        snapshot = HTTPBackendClient.map_nimblechonk_stats({
+            "state": "prefilling", "active_req_id": "chatcmpl-1", "queued": 2,
+            "device": "GPU", "gpu_arch": "blackwell", "ctx_max": 524288, "uptime_s": 12.5,
+            "model": "upstream-model", "version": "1.2.5", "commit": "abc",
+            "live": {"decode_tps": 0, "gen_tokens": 0, "gen_s": 0, "prefill_done": 50,
+                     "prefill_total": 100, "prefill_s": 0.25, "prefill_tps": 200},
+            "last": {"decode_tps": 80, "prefill_tps": 1600, "prompt_tokens": 100, "cached_tokens": 20,
+                     "gen_tokens": 10, "prefill_s": 0.05, "gen_s": 0.125, "cache_mode": "msg-continue"},
+            "totals": {"requests": 7, "prompt_tokens": 1000, "cached_tokens": 800, "gen_tokens": 70,
+                       "prefill_s": 2.5, "gen_s": 1.25, "avg_decode_tps": 56, "cache_hit_pct": 80},
+            "cache": {"live_tokens": 100, "ctx_used_pct": 12.5, "disk_used_mb": 10},
+            "tiers": {"vram_hit_pct": 90, "ram_hit_pct": 8, "ssd_hit_pct": 2},
+        })
+        self.assertEqual(snapshot["live"]["prefill_done"], 50)
+        self.assertEqual(snapshot["live"]["prefill_total"], 100)
+        self.assertEqual(snapshot["live"]["prefill_s"], 0.25)
+        self.assertEqual(snapshot["live"]["generated"], 0)
+        self.assertEqual(snapshot["last"]["cache_mode"], "msg-continue")
+        self.assertEqual(snapshot["totals"]["prompt_ms"], 2500)
+        self.assertEqual(snapshot["totals"]["decode_ms"], 1250)
+        self.assertEqual(snapshot["totals"]["cache_hit_pct"], 80)
+        self.assertEqual(snapshot["upstream"]["state"], "prefilling")
+        self.assertEqual(snapshot["upstream"]["ctx_max"], 524288)
+        self.assertEqual(snapshot["upstream"]["cache"]["live_tokens"], 100)
+        self.assertEqual(snapshot["upstream"]["tiers"]["vram_hit_pct"], 90)
 
     def test_close_is_idempotent_and_later_requests_use_fresh_connections(self):
         self.client.close()

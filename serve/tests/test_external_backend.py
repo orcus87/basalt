@@ -12,7 +12,7 @@ from unittest import mock
 
 from serve.engine.errors import EngineDied, EngineStartError
 from serve.external_service import ExternalService
-from serve.handler import serve
+from serve.handler import _external_token_started, serve
 from serve.http_backend import HTTPBackendClient
 from serve.router import Router
 from serve.tests.test_http_backend import FakeUpstream, SSE_BODY
@@ -169,6 +169,41 @@ class ExternalBackendIntegration(unittest.TestCase):
         service = ExternalService(client, model="external")
         service._upstream_snapshot()
         client.metrics_snapshot.assert_called_once_with(timeout=service._METRICS_TIMEOUT_S)
+
+    def test_role_only_chunk_does_not_start_generation(self):
+        self.assertFalse(_external_token_started({"choices": [{"delta": {"role": "assistant"}}]}))
+        self.assertFalse(_external_token_started({"choices": [{"delta": {}}]}))
+        self.assertTrue(_external_token_started({"choices": [{"delta": {"content": "hello"}}]}))
+        self.assertTrue(_external_token_started({"choices": [{"delta": {"reasoning_content": "think"}}]}))
+        self.assertTrue(_external_token_started({"choices": [{"delta": {"tool_calls": [{"id": "call"}]}}]}))
+        self.assertTrue(_external_token_started({"choices": [{"text": "hello"}]}))
+
+    def test_live_prefill_and_upstream_totals_reach_metrics(self):
+        client = mock.Mock()
+        client.metrics_snapshot.return_value = {
+            "live": {"tok_s": 0, "prefill_tok_s_mean": 1200, "prefill_done": 50,
+                     "prefill_total": 100, "prefill_s": 0.04, "generated": 0, "gen_s": 0},
+            "upstream": {"state": "prefilling", "queued": 2, "ctx_max": 524288,
+                         "device": "GPU", "uptime_s": 10},
+            "totals": {"requests": 7, "prompt": 1000, "reused": 800, "written": 70,
+                       "prompt_ms": 2500, "decode_ms": 1250, "cache_hit_pct": 80},
+            "last": {}, "best": {}, "history": {},
+        }
+        service = ExternalService(client, model="external")
+        service._loaded = True
+        service.begin_request("/v1/chat/completions")
+        run = service.run_state()
+        self.assertEqual(run["state"], "reading")
+        self.assertEqual(run["prefill_tok_s_mean"], 1200)
+        self.assertEqual(run["prefill_done"], 50)
+        self.assertEqual(run["prefill_total"], 100)
+        metrics = service.metrics()
+        self.assertEqual(metrics["live"]["prefill_tok_s_mean"], 1200)
+        self.assertEqual(metrics["live"]["prefill_done"], 50)
+        self.assertEqual(metrics["totals"]["requests"], 7)
+        self.assertEqual(metrics["totals"]["source"], "upstream")
+        self.assertEqual(metrics["engine"]["max_context"], 524288)
+        self.assertEqual(metrics["upstream"]["device"], "GPU")
 
     def test_ui_state_publishes_external_frame(self):
         state = UIState(self.router)

@@ -43,7 +43,7 @@ response arrives or the timeout expires. If the JSON health response contains
 ``state``, it must be ``ready`` unless ``require_ready=False`` is passed. It
 returns the health :class:`BackendResponse`. ``metrics_snapshot`` fetches
 ``/api/stats`` and
-returns only generic speed fields::
+returns generic speed fields plus, when the upstream provides them, live prefill progress and upstream totals/metadata::
 
     {
         "live": {"tok_s": ..., "prefill_tok_s_mean": ...},
@@ -183,6 +183,11 @@ def _history(value: Any) -> list[float]:
     if not isinstance(value, (list, tuple)):
         return []
     return [number for item in value if (number := _number(item)) is not None]
+
+
+def _milliseconds(value: Any) -> float | None:
+    seconds = _number(value)
+    return seconds * 1000 if seconds is not None else None
 
 
 class HTTPBackendClient:
@@ -478,26 +483,38 @@ class HTTPBackendClient:
 
     @staticmethod
     def map_nimblechonk_stats(stats: Mapping[str, Any]) -> dict[str, Any]:
-        """Map NimbleChonk's stats JSON to Basalt's generic speed-only fields."""
+        """Map NimbleChonk's stats JSON to Basalt's metrics fields.
+
+        The speed fields remain generic.  Live prefill progress and the upstream's own totals/metadata are retained as
+        well: Basalt uses them for the live dashboard instead of replacing them with the last completed request.
+        """
         if not isinstance(stats, Mapping):
             raise TypeError("stats must be a mapping")
         live = stats.get("live") if isinstance(stats.get("live"), Mapping) else {}
         last = stats.get("last") if isinstance(stats.get("last"), Mapping) else {}
         best = stats.get("best") if isinstance(stats.get("best"), Mapping) else {}
+        totals = stats.get("totals") if isinstance(stats.get("totals"), Mapping) else {}
+        cache = stats.get("cache") if isinstance(stats.get("cache"), Mapping) else {}
+        tiers = stats.get("tiers") if isinstance(stats.get("tiers"), Mapping) else {}
         last_decode = _ratio(last.get("gen_tokens"), last.get("gen_s"))
         if last_decode is None:
             last_decode = _number(last.get("decode_tps"))
         live_prefill = _number(live.get("prefill_tps"))
         if live_prefill is None:
             live_prefill = _ratio(live.get("prefill_done"), live.get("prefill_s"))
-        return {
+        last_prefill = _number(last.get("prefill_tps"))
+        prompt = _number(last.get("prompt_tokens"))
+        cached = _number(last.get("cached_tokens"))
+        if last_prefill is None and prompt is not None and cached is not None:
+            last_prefill = _ratio(max(0, prompt - cached), last.get("prefill_s"))
+        result = {
             "live": {
                 "tok_s": _number(live.get("decode_tps")),
                 "prefill_tok_s_mean": live_prefill,
             },
             "last": {
                 "decode_tok_s": last_decode,
-                "prefill_tps": _number(last.get("prefill_tps")),
+                "prefill_tps": last_prefill,
                 "prompt_tokens": last.get("prompt_tokens"),
                 "cached_tokens": last.get("cached_tokens"),
                 "gen_tokens": last.get("gen_tokens"),
@@ -514,6 +531,46 @@ class HTTPBackendClient:
                 "prefill_tok_s_mean": _history(stats.get("prefill_hist")),
             },
         }
+        for key in ("prefill_done", "prefill_total", "prefill_s"):
+            if key in live:
+                result["live"][key] = _number(live[key])
+        for source, target in (("gen_tokens", "generated"), ("gen_s", "gen_s")):
+            if source in live:
+                result["live"][target] = _number(live[source])
+        if "cache_mode" in last:
+            result["last"]["cache_mode"] = last["cache_mode"]
+        if totals:
+            result["totals"] = {
+                "requests": _number(totals.get("requests")),
+                "prompt": _number(totals.get("prompt_tokens")),
+                "reused": _number(totals.get("cached_tokens")),
+                "written": _number(totals.get("gen_tokens")),
+                "prompt_ms": _milliseconds(totals.get("prefill_s")),
+                "decode_ms": _milliseconds(totals.get("gen_s")),
+                "avg_decode_tok_s": _number(totals.get("avg_decode_tps")),
+                "cache_hit_pct": _number(totals.get("cache_hit_pct")),
+            }
+        upstream = {}
+        for key in ("state", "active_req_id", "device", "gpu_arch", "version", "commit", "model"):
+            if key in stats:
+                upstream[key] = stats[key]
+        for key in ("queued", "ctx_max", "uptime_s"):
+            if key in stats:
+                upstream[key] = _number(stats[key])
+        if cache:
+            upstream["cache"] = {key: cache[key] for key in (
+                "live_tokens", "max_ctx", "ctx_used_pct", "last_mode", "last_miss_reason", "trie_nodes",
+                "disk_entries", "disk_used_mb", "disk_max_gb", "disk_used_pct", "disk_hits",
+            ) if key in cache}
+        if tiers:
+            upstream["tiers"] = {key: tiers[key] for key in (
+                "n_managed", "vram_slots", "ram_slots", "ssd_slots", "vram_hit_pct", "ram_hit_pct", "ssd_hit_pct",
+                "promotions", "evictions", "ram_arena_gb", "vram_dense_gb", "vram_slab_gb", "kv_gb",
+                "vram_used_gb", "vram_free_gb", "vram_total_gb", "cpu_threads",
+            ) if key in tiers}
+        if upstream:
+            result["upstream"] = upstream
+        return result
 
     def metrics_snapshot(self, stats_path: str = "/api/stats", *, timeout: float | None = None) -> dict[str, Any]:
         """Fetch and map an upstream stats endpoint (NimbleChonk by default)."""

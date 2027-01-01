@@ -154,6 +154,30 @@ def api_origin_script(api_host: str | None, api_port: int) -> bytes:
             f'</script>\n').encode()
 
 
+def _external_token_started(item) -> bool:
+    """Whether an upstream SSE chunk contains generated output, not just protocol metadata.
+
+    NimbleChonk sends a role-only chunk before it starts reading the prompt.  Counting that chunk as the first token
+    would make Basalt leave the prefill phase before the upstream has read anything.
+    """
+    choices = item.get("choices") if isinstance(item, dict) else None
+    if not isinstance(choices, list):
+        return False
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta")
+        if isinstance(delta, dict):
+            if any(delta.get(key) for key in ("content", "reasoning_content", "text")):
+                return True
+            if delta.get("tool_calls"):
+                return True
+        # OpenAI completions use ``text`` directly on the choice rather than a chat ``delta`` object.
+        if choice.get("text"):
+            return True
+    return False
+
+
 def make_handler(target: Service | Router, surface=None, web_port=None, api_script=b""):
     """`surface` None: one socket, every route. "api" or "web": one of the two listeners of split ports; the API one
     takes `web_port` (the page's, whose origin it lets in), the web one `api_script` (api_origin_script)."""
@@ -425,7 +449,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if isinstance(item.get("usage"), dict):
                 usage.update(item["usage"])
                 self.svc.note_usage(item["usage"])
-            if item.get("choices"):
+            if _external_token_started(item):
                 self.svc.first_token()
 
         def _external_request(self, path: str, req: dict) -> None:

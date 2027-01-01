@@ -395,6 +395,7 @@ class ExternalService:
             prompt_s = (prompt_ms / 1000.0) if prompt_ms is not None else None
             if prompt_s is None and int(prompt_tokens or 0):
                 prompt_s = max(0.0, (first or now) - started)
+            ttft_s = (first - started) if first is not None else None
             decode_tps = completion_tokens / decode_s if completion_tokens and decode_s > 0 else None
             read_tokens = max(0, int(prompt_tokens or 0) - int(cached_tokens or 0))
             prefill_tps = read_tokens / prompt_s if read_tokens and prompt_s and prompt_s > 0 else None
@@ -411,6 +412,7 @@ class ExternalService:
                 "prefill_tok_s": round(prefill_tps, 1) if prefill_tps is not None else None,
                 "prompt_ms": round(prompt_s * 1000, 3) if prompt_s is not None else None,
                 "decode_ms": round(decode_s * 1000, 3) if decode_s is not None else None,
+                "ttft_s": round(ttft_s, 3) if ttft_s is not None else None,
                 "duration_s": round(duration, 3),
                 "finish": finish,
                 "error": error,
@@ -440,7 +442,7 @@ class ExternalService:
                     self.best["prefill"] = {"tok_s": round(prefill_tps, 1), "id": row["id"],
                                             "time": started, "read_tokens": read_tokens}
             self.prom.record(finish=finish or "unknown",
-                             ttft_s=(first - started) if first is not None else None,
+                             ttft_s=ttft_s,
                              duration_s=duration, decode_ms=decode_s * 1000 if decode_s is not None else None,
                              output_tokens=int(completion_tokens or 0), drafts_offered=None, drafts_accepted=None)
             self._save_totals()
@@ -461,16 +463,23 @@ class ExternalService:
             self._stats_at = now
         return self._stats_cache
 
-    def _upstream_speed(self) -> tuple[float | None, float | None]:
+    @staticmethod
+    def _number(value) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            return None
+        return float(value)
+
+    def _upstream_speed(self, snapshot=None) -> tuple[float | None, float | None]:
+        snap = self._upstream_snapshot() if snapshot is None else snapshot
         try:
-            snap = self._upstream_snapshot()
+            live = snap.get("live", snap)
         except Exception:
             return None, None
-        live = snap.get("live", snap)
-        decode = live.get("decode_tps", live.get("tok_s"))
-        prefill = live.get("prefill_tps", live.get("prefill_tok_s_mean"))
-        return (float(decode) if isinstance(decode, (int, float)) else None,
-                float(prefill) if isinstance(prefill, (int, float)) else None)
+        if not isinstance(live, dict):
+            return None, None
+        decode = live.get("tok_s", live.get("decode_tps"))
+        prefill = live.get("prefill_tok_s_mean", live.get("prefill_tps"))
+        return self._number(decode), self._number(prefill)
 
     def _upstream_last_row(self, snapshot: dict) -> dict | None:
         last = snapshot.get("last") if isinstance(snapshot, dict) else None
@@ -497,6 +506,7 @@ class ExternalService:
             "read_tokens": max(0, int(prompt or 0) - int(cached or 0)),
             "prefill_tok_s": round(float(prefill), 1) if isinstance(prefill, (int, float)) else None,
             "prompt_ms": round(float(prefill_s) * 1000, 3) if prefill_s is not None else None,
+            "ttft_s": round(float(prefill_s), 3) if prefill_s is not None else None,
             "duration_s": round(float(prefill_s or 0) + float(gen_s or 0), 3)
             if prefill_s is not None or gen_s is not None else None,
             "finish": last.get("finish_reason") or "stop",
@@ -507,33 +517,61 @@ class ExternalService:
         now = time.time()
         self._speed_samples.append((now, decode, prefill))
 
-    def run_state(self) -> dict:
-        decode, prefill = self._upstream_speed()
+    def run_state(self, snapshot=None) -> dict:
+        snapshot = self._upstream_snapshot() if snapshot is None else snapshot
+        decode, prefill = self._upstream_speed(snapshot)
+        upstream = snapshot.get("upstream", {}) if isinstance(snapshot, dict) else {}
+        upstream_live = snapshot.get("live", {}) if isinstance(snapshot, dict) else {}
+        if not isinstance(upstream, dict):
+            upstream = {}
+        if not isinstance(upstream_live, dict):
+            upstream_live = {}
         if decode is None:
             decode = self._decode_tps
-        if prefill is None:
-            prefill = self._prefill_tps
         with self.status_lock:
             current = dict(self._current)
             active = self._active
+        upstream_state = upstream.get("state")
         if self.loading:
             state = "loading"
-        elif active and current.get("first_token") is None:
-            state = "reading"
         elif active:
-            state = "generating"
+            if upstream_state == "prefilling":
+                state = "reading"
+            elif upstream_state == "generating":
+                state = "generating"
+            elif current.get("first_token") is None:
+                state = "reading"
+            else:
+                state = "generating"
         elif not self.loaded():
             state = "unloaded"
         else:
             state = "idle"
+        reading = state == "reading"
+        generated = current.get("generated")
+        if state == "generating":
+            upstream_generated = self._number(upstream_live.get("generated"))
+            if upstream_generated is not None:
+                generated = upstream_generated
+        live_prefill = self._number(upstream_live.get("prefill_tok_s_mean")) if reading else None
+        if live_prefill is None:
+            live_prefill = prefill if reading else None
+        prompt_tokens = self._number(current.get("prompt_tokens"))
+        if live_prefill is None and reading and prompt_tokens:
+            started = current.get("started")
+            if started:
+                live_prefill = prompt_tokens / max(1e-6, time.time() - started)
         return {
             "state": state,
             "prompt_tokens": current.get("prompt_tokens") if active else None,
-            "generated": current.get("generated") if active else None,
+            "generated": generated if active else None,
             "elapsed_s": round(time.time() - current["started"], 1) if active and current.get("started") else None,
             "tok_s": round(decode, 1) if state == "generating" and decode is not None else None,
             "phase": "reading" if state == "reading" else "generating" if state == "generating" else None,
-            "prefill_tok_s_mean": prefill if active else None,
+            "prefill_tok_s_mean": live_prefill,
+            "prefill_done": self._number(upstream_live.get("prefill_done")) if reading else None,
+            "prefill_total": self._number(upstream_live.get("prefill_total")) if reading else None,
+            "prefill_s": self._number(upstream_live.get("prefill_s")) if reading else None,
         }
 
     def _tok_s(self) -> float:
@@ -564,14 +602,26 @@ class ExternalService:
         return self.prom.snapshot()
 
     def metrics(self, include_slots: bool = False) -> dict:
-        run = self.run_state()
         snapshot = self._upstream_snapshot()
-        decode, prefill = self._upstream_speed()
+        run = self.run_state(snapshot)
+        decode, prefill = self._upstream_speed(snapshot)
+        upstream = snapshot.get("upstream", {}) if isinstance(snapshot, dict) else {}
+        if not isinstance(upstream, dict):
+            upstream = {}
+        ctx_max = self._number(upstream.get("ctx_max"))
+        if ctx_max is not None and ctx_max > 0:
+            self.max_context = int(ctx_max)
+            self.engine.max_context = self.max_context
         if decode is not None:
             self._decode_tps = decode
         if prefill is not None:
             self._prefill_tps = prefill
-        self._sample_speed(self._decode_tps, self._prefill_tps)
+        sample_decode = run.get("tok_s")
+        sample_prefill = run.get("prefill_tok_s_mean")
+        if run.get("state") in ("idle", "unloaded", "asleep"):
+            sample_decode = self._decode_tps
+            sample_prefill = self._prefill_tps
+        self._sample_speed(sample_decode, sample_prefill)
         samples = list(self._speed_samples)
         last_snapshot = snapshot.get("last", {}) if isinstance(snapshot, dict) else {}
         if isinstance(last_snapshot, dict):
@@ -600,22 +650,37 @@ class ExternalService:
         }
         with self.status_lock:
             requests = list(self.history)[::-1][:12]
-            totals = {"since": self.totals_since, "requests": self.requests_done, **self.totals}
+            local_totals = {"since": self.totals_since, "requests": self.requests_done, **self.totals}
+        totals = local_totals
+        upstream_totals = snapshot.get("totals") if isinstance(snapshot, dict) else {}
+        upstream_requests = self._number(upstream_totals.get("requests")) if isinstance(upstream_totals, dict) else None
+        if upstream_requests is not None and (upstream_requests > 0 or self.requests_done == 0):
+            totals = dict(upstream_totals)
+            uptime = self._number(upstream.get("uptime_s"))
+            totals["since"] = int(time.time() - uptime) if uptime is not None else self.totals_since
+            totals["source"] = "upstream"
         upstream_last = self._upstream_last_row(snapshot)
         if upstream_last is not None:
             requests = [upstream_last, *requests]
+        upstream_queued = self._number(upstream.get("queued"))
         live = {
             **run,
             "load": None,
-            "queued": 0,
+            "queued": upstream_queued if upstream_queued is not None else 0,
             "slots": self.slot_stats(),
             "queue": [],
             "kv": self.kv_cells(),
             "preempted": None,
         }
+        engine = {"model": self.model, "max_context": self.max_context}
+        for key in ("device", "gpu_arch", "version", "commit", "uptime_s"):
+            if upstream.get(key) is not None:
+                engine[key] = upstream[key]
+        if upstream.get("model"):
+            engine["backend_model"] = upstream["model"]
         result = {
             "external": True,
-            "engine": {"model": self.model, "max_context": self.max_context},
+            "engine": engine,
             "live": live,
             "requests": requests,
             "last": {"decode_tok_s": self._last_decode_tps},
@@ -629,6 +694,8 @@ class ExternalService:
             "hardware_static": {},
             "history": speed_history,
         }
+        if upstream:
+            result["upstream"] = upstream
         if include_slots:
             result["slots"] = []
         return result

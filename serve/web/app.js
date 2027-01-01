@@ -110,8 +110,13 @@ function drawHero(live, hist, reqs, best, slots, total) {
   // the live read rate while reading, else the newest finished request's that really read its prompt (a follow-up that read a
   // few tokens past its cache has no meaningful rate)
   const rp = reqs.find(realRead), lastPre = rp ? readRate(rp) : null;
-  const livePre = reading && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
+  const { prefill_done, prefill_total } = live;
+  const livePre = reading && num(live.prefill_tok_s_mean) &&
+    (live.prefill_tok_s_mean > 0 || num(prefill_total));
   const pre = livePre ? live.prefill_tok_s_mean : lastPre;
+  const preProgress = reading && num(prefill_done) && num(prefill_total) && prefill_total > 0
+    ? `${fmt(prefill_done)} / ${fmt(prefill_total)} tok · ${Math.min(100, Math.round(prefill_done / prefill_total * 100))}%`
+    : null;
   html($("#pre-k"), `${esc(BTI18N.t('hero.prefill'))}${!livePre && lastPre != null ? `<span>${rp === reqs[0] ? esc(BTI18N.t('hero.prefillLastRequest')) : esc(BTI18N.t('hero.lastRead'))}</span>` : ""}`);
   fig($("#pre-v"), num(pre) ? fmt(pre) : null, "tok/s");
   $("#pre-v").classList.toggle("idle", !livePre);
@@ -121,7 +126,7 @@ function drawHero(live, hist, reqs, best, slots, total) {
   hoverChart($("#pre-chart"), pa);
   const lp = r && num(r.prompt_tokens) ? { tokens: fmt(r.prompt_tokens), seconds: num(r.prompt_ms) ? (r.prompt_ms / 1000).toFixed(2) : null } : null;
   const hit = r && r.prompt_tokens > 0 && num(r.reused) ? Math.round(r.reused / r.prompt_tokens * 100) : null;
-  text($("#pre-sub"), lp ? BTI18N.t(lp.seconds != null ? (hit != null ? 'hero.lastPromptTimedCached' : 'hero.lastPromptTimed') : (hit != null ? 'hero.lastPromptPlainCached' : 'hero.lastPromptPlain'), { ...lp, pct: hit }) : "");
+  text($("#pre-sub"), preProgress || (lp ? BTI18N.t(lp.seconds != null ? (hit != null ? 'hero.lastPromptTimedCached' : 'hero.lastPromptTimed') : (hit != null ? 'hero.lastPromptPlainCached' : 'hero.lastPromptPlain'), { ...lp, pct: hit }) : ""));
   title($("#pre-v"), [lp ? BTI18N.t(lp.seconds != null ? 'hero.lastPromptTitleTimed' : 'hero.lastPromptTitlePlain', lp) : "", hit != null ? BTI18N.t('hero.prefixCacheHitLine', { pct: hit }) : "",
     bp ? BTI18N.t('hero.bestPrefillTitle', { rate: fmt(bp.tok_s), id: bp.id, tokens: fmt(bp.read_tokens) }) : ""].filter(Boolean).join("\n"));
 }
@@ -130,7 +135,7 @@ observeMap(() => active, () => { if (M) draw(); });
 
 /* ---- tabs: Requests | Stats | Slots | Hardware | Logs (keys 1-5 and L; #tab=req|stats|slots|hw|logs opens one) ---- */
 const TABS = ["req", "stats", "slots", "hw", "logs"];
-const tabsFor = () => M && M.external ? ["req"] : TABS;
+const tabsFor = () => M && M.external ? ["req", "stats"] : TABS;
 const fromHash = (/tab=(\w+)/.exec(location.hash) || [])[1];
 let tab = (t => TABS.includes(t) ? t : "req")(fromHash || storeGet("basalt.tab3"));
 function setTab(t) {
@@ -155,7 +160,7 @@ function drawTabs(live, reqs, slots, total, G) {
     ["slots", BTI18N.t('tabs.slots'), active ? (total > 1 ? BTI18N.t('tabs.activeOf', { active, total }) : BTI18N.t('tabs.oneActive')) : total > 1 ? "" : BTI18N.t('tabs.oneSlot'), active ? "hot" : ""],
     ["hw", BTI18N.t('tabs.hardware'), G.length ? BTI18N.t(G.length === 1 ? 'tabs.gpuOne' : 'tabs.gpus', { n: G.length }) : "", ""],
     ["logs", BTI18N.t('tabs.logs'), warnCount ? BTI18N.t('tabs.warnBadge', { n: warnCount }) : logCount ? fmt(logCount) : "", warnCount ? "warn" : ""]];
-  const visible = M && M.external ? T.filter(t => t[0] === "req") : T;
+  const visible = M && M.external ? T.filter(t => t[0] === "req" || t[0] === "stats") : T;
   html($("#tabs"), visible.map(t => `<button type="button" role="tab" data-t="${t[0]}" aria-selected="${t[0] === tab}">`
     + `<span>${esc(t[1])}</span>${t[2] ? `<em class="${t[3]}">${esc(t[2])}</em>` : ""}</button>`).join(""));
   if (!(M && M.external)) title($("#tabs").lastElementChild, warnCount ? BTI18N.t('tabs.logLinesWarnings', { n: fmt(logCount), warnings: warnCount }) : BTI18N.t('tabs.logLines', { n: fmt(logCount) }));
@@ -178,9 +183,18 @@ function sessionList(t) {
       + kv(esc(BTI18N.t('requests.averageRead')), n.prompt_ms > 0 ? `${fmt((n.prompt - n.reused) / (n.prompt_ms / 1000))} <span class="u">tok/s</span>` : "-")
       + kv(esc(BTI18N.t('requests.countingSince')), esc(since)) : kv(esc(BTI18N.t('requests.requestsServed')), "-")) + `</dl>`;
 }
+function externalUpstream(m) {
+  const u = m.upstream || {}, rows = [], totals = m.totals || {};
+  if (u.device) rows.push(kv(esc(BTI18N.t('topbar.factGpu')), esc(u.device)));
+  if (num(u.ctx_max)) rows.push(kv(esc(BTI18N.t('slots.context')), fmt(u.ctx_max)));
+  if (num(u.uptime_s)) rows.push(kv(esc(BTI18N.t('hardware.uptime')), esc(dur(u.uptime_s * 1000))));
+  if (num(totals.cache_hit_pct)) rows.push(kv(esc(BTI18N.t('requests.prefixCacheHit')), `${totals.cache_hit_pct.toFixed(1)}%`));
+  return rows.length ? `<h3>${esc(BTI18N.t('requests.totals'))}</h3><dl class="kv">${rows.join("")}</dl>` : "";
+}
 // Stats: the tokens of the recent requests, the last request with the best since the server started, and the totals
 function drawStats(live, reqs) {
-  html($("#p-stats"), `<div class="stats-tab"><div class="rq-side chart">${ctxHistory(reqs)}</div><div class="rq-side fixed">${lastList(reqs, M.best || {})}${cacheList(M.conversation, live)}</div>`
+  const upstream = M.external ? externalUpstream(M) : "";
+  html($("#p-stats"), `<div class="stats-tab"><div class="rq-side chart">${ctxHistory(reqs)}</div><div class="rq-side fixed">${lastList(reqs, M.best || {})}${cacheList(M.conversation, live)}${upstream}</div>`
     + `<div class="rq-side fixed">${sessionList(M.totals)}</div></div>`);
 }
 
@@ -375,7 +389,7 @@ function scheduleDraw() {
 }
 function draw() {
   if (!M || !active || document.hidden) return;
-  if (M.external && tab !== "req") tab = "req";
+  if (M.external && !["req", "stats"].includes(tab)) tab = "req";
   const live = M.live || {}, eng = M.engine || {}, hist = M.history || {}, reqs = M.requests || [];
   const external = !!M.external;
   const total = external ? 1 : (live.slots || {}).total || 1, slots = external ? [] : M.slots || [];
